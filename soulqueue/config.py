@@ -1,0 +1,56 @@
+"""Переменные окружения и постоянные значения."""
+import os
+
+DB_PATH = os.environ.get("DB_PATH", "/data/tracks.db")
+DEFAULT_STALL_SECONDS = 600
+DEFAULTS = {
+    "slskd_url": os.environ.get("SLSKD_URL", "http://slskd:5030").rstrip("/"),
+    "api_key": os.environ.get("SLSKD_API_KEY", ""),
+    "search_seconds": int(os.environ.get("SEARCH_SECONDS", "30")),
+    "retry_seconds": int(os.environ.get("RETRY_SECONDS", "90")),
+    "concurrency": int(os.environ.get("CONCURRENCY", "3")),
+    "match_threshold": int(os.environ.get("MATCH_THRESHOLD", "25")),
+    "retry_match_threshold": int(os.environ.get("RETRY_MATCH_THRESHOLD", "15")),
+    "download_stall_seconds": int(os.environ.get("DOWNLOAD_STALL_SECONDS", str(DEFAULT_STALL_SECONDS))),
+    "download_max_retries": int(os.environ.get("DOWNLOAD_MAX_RETRIES", "5")),
+    "retry_enabled": os.environ.get("RETRY_ENABLED", "true").lower() == "true",
+    "burst_searches": os.environ.get("BURST_SEARCHES", "false").lower() == "true",
+    "lastfm_api_key": os.environ.get("LASTFM_API_KEY", ""),
+    "lastfm_shared_secret": os.environ.get("LASTFM_SHARED_SECRET", ""),
+    "lastfm_username": os.environ.get("LASTFM_USERNAME", ""),
+    "lastfm_session_key": "",
+    "lastfm_auth_token": "",
+}
+MAX_STALL_SECONDS = 86400
+AUDIO_EXTS = {".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wav", ".aiff", ".wma"}
+NAVIDROME_MUSIC_PATH = os.environ.get("NAVIDROME_MUSIC_PATH", "").strip()
+NAVIDROME_PLAYLIST_PATH = os.environ.get("NAVIDROME_PLAYLIST_PATH", "").strip()
+NAVIDROME_URL = os.environ.get("NAVIDROME_URL", "").strip().rstrip("/")
+NAVIDROME_USERNAME = os.environ.get("NAVIDROME_USERNAME", "").strip()
+NAVIDROME_PASSWORD = os.environ.get("NAVIDROME_PASSWORD", "")
+SLSKD_DOWNLOADS_PATH = os.environ.get("SLSKD_DOWNLOADS_PATH", "").strip()
+DOWNLOAD_DESTINATION_PATH = os.environ.get("DOWNLOAD_DESTINATION_PATH", "").strip()
+RECENT_PLAYLIST_ID = "recent_tracks"
+RECENT_PLAYLIST_NAME = "Похожие на недавние прослушивания"
+# Перенос готового файла повторяется с растущей паузой, примерно в течение суток.
+MAX_MOVE_ATTEMPTS = 30
+
+# Состояния трека, сгруппированные так, как их показывает интерфейс.
+SEARCHING = ("searching", "retrying", "sequential_searching")
+RUNNING_SEARCHES = ("claimed", *SEARCHING)
+DOWNLOADING = ("download_queuing", "download_queued", "downloading")
+STATUS_GROUPS = {
+    "waiting": ("staged", "queued", "claimed", "retry_wait", "retry_queued", "error_queued", "sequential_queued"),
+    "searching": SEARCHING,
+    "downloading": DOWNLOADING,
+    "downloaded": ("downloaded",),
+    "found": ("found",),
+    "not_found": ("not_found",),
+    "failed": ("error", "download_error"),
+}
+FINISHED = ("downloaded", "download_error", "not_found", "error", "found")
+
+
+def sql_list(statuses):
+    """Литерал для IN (...): только для постоянных наборов из этого файла."""
+    return "(" + ",".join(f"'{status}'" for status in statuses) + ")"

@@ -1,7 +1,11 @@
 .git
+.github
 .env
-__pycache__
+.env.*
+**/__pycache__
 *.pyc
 *.db
 *.sqlite*
-
+android-player
+tests
+.pytest_cache

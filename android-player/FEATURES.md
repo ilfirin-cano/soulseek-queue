@@ -58,9 +58,9 @@ Implemented in this repository:
 Not yet implemented / must not be considered release-ready:
 - Full artist/album/genre navigation and native Navidrome playlist CRUD.
 - Reliable queue editing, persistence and server `getPlayQueue`/`savePlayQueue` synchronization.
-- Seek/next/previous UI, playback progress, scrobble threshold logic and `reportPlayback`.
+- Scrobble threshold logic and `reportPlayback`.
 - Recommendation modes beyond recent/top/loved, detail/status views and reconciliation of downloaded items with Navidrome IDs.
-- Cover art, lyrics, offline downloads, Android Auto, Bluetooth/media-button QA and accessibility polish.
+- Lyrics, offline downloads, Android Auto, Bluetooth/media-button QA and accessibility polish.
 - Unit/instrumentation tests and a verified release build.
 
 ## Build validation

@@ -1,0 +1,377 @@
+"""Плейлисты рекомендаций: хранение, постановка в очередь и файлы M3U."""
+import hashlib
+import logging
+import os
+import pathlib
+import re
+import threading
+import time
+import uuid
+
+from . import navidrome, state
+from .config import (AUDIO_EXTS, DOWNLOAD_DESTINATION_PATH, NAVIDROME_MUSIC_PATH, NAVIDROME_PLAYLIST_PATH,
+                     RECENT_PLAYLIST_ID, RECENT_PLAYLIST_NAME)
+from .db import connect
+
+log = logging.getLogger("soulqueue")
+playlist_sync_lock = threading.Lock()
+playlist_seed_lock = threading.Lock()
+
+
+def recommendation_item_id(item, playlist_id=RECENT_PLAYLIST_ID):
+    key = "\0".join((playlist_id, item.get("artist", "").strip().casefold(), item.get("title", "").strip().casefold()))
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+
+
+def recommendation_playlist_name(body):
+    custom = str(body.get("name", "")).strip()
+    if custom:
+        return custom[:120]
+    mode = str(body.get("mode", "top_tracks"))
+    period_names = {"overall": "за всё время", "12month": "за 12 месяцев", "6month": "за 6 месяцев",
+                    "3month": "за 3 месяца", "1month": "за месяц", "7day": "за неделю"}
+    period = period_names.get(str(body.get("period", "overall")), str(body.get("period", "overall")))
+    query = str(body.get("query", "")).strip()
+    artist = str(body.get("artist", "")).strip()
+    names = {
+        "recent_tracks": RECENT_PLAYLIST_NAME,
+        "top_tracks": f"Похожие на топ-треки {period}",
+        "loved_tracks": "Похожие на любимые треки",
+        "top_artists": f"Треки похожих исполнителей {period}",
+        "genre_tracks": f"Треки по тегу {query}",
+        "genre_artists": f"Исполнители по тегу {query}",
+        "similar_artist": f"Похожие на исполнителя {query}",
+        "similar_track": f"Похожие на {artist} — {query}",
+    }
+    return names.get(mode, "Рекомендации Last.fm")[:120]
+
+
+def unique_playlist_name(name, playlist_id=None):
+    with connect() as db:
+        rows = db.execute("SELECT id,name FROM recommendation_playlists").fetchall()
+    existing = {safe_playlist_folder(row["name"]).casefold() for row in rows if row["id"] != playlist_id}
+    if safe_playlist_folder(name).casefold() not in existing:
+        return name
+    index = 2
+    while True:
+        suffix = f" ({index})"
+        candidate = name[:120 - len(suffix)] + suffix
+        if safe_playlist_folder(candidate).casefold() not in existing:
+            return candidate
+        index += 1
+
+
+def store_recommendation_playlist(items, playlist_id, name, category):
+    now = time.time()
+    with connect() as db:
+        db.execute("INSERT INTO recommendation_playlists(id,name,category,updated) VALUES(?,?,?,?) "
+                   "ON CONFLICT(id) DO UPDATE SET name=excluded.name,updated=excluded.updated",
+                   (playlist_id, name, category, now))
+        ids = []
+        for position, item in enumerate(items):
+            item_id = recommendation_item_id(item, playlist_id)
+            ids.append(item_id)
+            db.execute("""INSERT INTO recommendation_items
+                (id,playlist_id,artist,title,match,source,url,position,created)
+                VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                playlist_id=excluded.playlist_id,artist=excluded.artist,title=excluded.title,
+                match=excluded.match,source=excluded.source,url=excluded.url,
+                position=excluded.position,created=excluded.created""",
+                       (item_id, playlist_id, item.get("artist", ""), item.get("title", ""),
+                        item.get("match"), item.get("source", ""), item.get("url", ""), position, now))
+        if ids:
+            placeholders = ",".join("?" for _ in ids)
+            db.execute(f"DELETE FROM recommendation_items WHERE playlist_id=? AND id NOT IN ({placeholders})",
+                       [playlist_id, *ids])
+        else:
+            db.execute("DELETE FROM recommendation_items WHERE playlist_id=?", (playlist_id,))
+    return [dict(item, id=recommendation_item_id(item, playlist_id)) for item in items]
+
+
+def store_recent_recommendations(items):
+    stored = store_recommendation_playlist(items, RECENT_PLAYLIST_ID, RECENT_PLAYLIST_NAME, RECENT_PLAYLIST_ID)
+    sync_navidrome_playlist()
+    return stored
+
+
+def library_file(relative):
+    """Путь к файлу библиотеки по сохранённому относительному пути или None."""
+    if not relative:
+        return None
+    for value in (DOWNLOAD_DESTINATION_PATH, NAVIDROME_MUSIC_PATH):
+        if not value:
+            continue
+        root = pathlib.Path(value).resolve()
+        candidate = (root / pathlib.PurePosixPath(relative)).resolve()
+        if candidate.is_relative_to(root) and candidate.is_file():
+            return candidate.relative_to(root).as_posix()
+    return None
+
+
+def queue_recommendations(items, start=True, download=True):
+    """Добавить рекомендации или строки пользователя (line) в очередь, связав их с плейлистом."""
+    valid = []
+    for item in items:
+        if item.get("line"):
+            valid.append((item, item["line"]))
+            continue
+        artist = str(item.get("artist", "")).strip()
+        title = str(item.get("title", "")).strip()
+        if artist:
+            valid.append((item, f"{artist} - {title}" if title else artist))
+    if not valid:
+        return {"added": 0, "skipped": 0, "resumed": False, "staged": not start}
+    now = time.time()
+    batch_id = str(uuid.uuid4())
+    status = "queued" if start else "staged"
+    resumed = state.pause_event.is_set() and start
+    added = skipped = 0
+    with state.lock:
+        if start:
+            state.set_paused(False)
+        with connect() as db:
+            for item, line in valid:
+                recommendation_id = item.get("id")
+                playlist_id = None
+                if recommendation_id:
+                    existing = db.execute("SELECT track_id,playlist_id,local_path FROM recommendation_items WHERE id=?", (recommendation_id,)).fetchone()
+                    if existing and (existing["track_id"] or library_file(existing["local_path"])):
+                        skipped += 1
+                        continue
+                    if existing:
+                        playlist_id = existing["playlist_id"]
+                track_id = str(uuid.uuid4())
+                db.execute("INSERT INTO tracks(id,title,query,status,created,updated,batch_id,download_enabled,recommendation_id,playlist_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                           (track_id, line, line, status, now, now, batch_id, int(download), recommendation_id, playlist_id))
+                if recommendation_id:
+                    db.execute("UPDATE recommendation_items SET track_id=? WHERE id=?", (track_id, recommendation_id))
+                added += 1
+    if start and added:
+        state.queue_event.set()
+    if any(item.get("id") for item, _ in valid):
+        sync_navidrome_playlist()
+    return {"added": added, "skipped": skipped, "resumed": resumed, "staged": not start}
+
+
+def _playlist_entries(playlist_id):
+    """Return existing playlist files in their persistent append order."""
+    _seed_playlist_entries(playlist_id)
+    root = pathlib.Path(DOWNLOAD_DESTINATION_PATH or NAVIDROME_MUSIC_PATH or ".").resolve()
+    with connect() as db:
+        rows = db.execute("SELECT * FROM playlist_entries WHERE playlist_id=? ORDER BY position,id", (playlist_id,)).fetchall()
+    entries = []
+    for row in rows:
+        candidate = (root / pathlib.PurePosixPath(row["path"])).resolve()
+        if candidate.is_relative_to(root) and candidate.is_file():
+            item = dict(row)
+            item["available"] = True
+            entries.append(item)
+    return entries
+
+
+def safe_playlist_folder(name):
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", str(name or "")).strip(" .")
+    return (cleaned[:120] or "Плейлист")
+
+
+def _seed_playlist_entries(playlist_id):
+    with playlist_seed_lock:
+        _seed_playlist_entries_locked(playlist_id)
+
+
+def _seed_playlist_entries_locked(playlist_id):
+    """Import the existing M3U once, then append any legacy files deterministically."""
+    root = pathlib.Path(DOWNLOAD_DESTINATION_PATH or NAVIDROME_MUSIC_PATH or ".").resolve()
+    with connect() as db:
+        playlist = db.execute("SELECT name FROM recommendation_playlists WHERE id=?", (playlist_id,)).fetchone()
+        if not playlist or db.execute("SELECT 1 FROM playlist_entries WHERE playlist_id=? LIMIT 1", (playlist_id,)).fetchone():
+            return
+        folder_name = safe_playlist_folder(playlist["name"])
+    playlist_dir = pathlib.Path(NAVIDROME_PLAYLIST_PATH) if NAVIDROME_PLAYLIST_PATH else root
+    output = playlist_dir / f"{folder_name}.m3u"
+    with connect() as db:
+        if db.execute("SELECT 1 FROM playlist_entries WHERE playlist_id=? LIMIT 1", (playlist_id,)).fetchone():
+            return
+        ordered = []
+        if output.is_file():
+            try:
+                prior_lines = output.read_text(encoding="utf-8-sig").splitlines()
+                for index, line in enumerate(prior_lines):
+                    value = line.strip()
+                    if not value or value.startswith("#"):
+                        continue
+                    candidate = (root / pathlib.PurePosixPath(value)).resolve()
+                    if candidate.is_relative_to(root) and candidate.is_file() and candidate.suffix.lower() in AUDIO_EXTS:
+                        title = candidate.stem
+                        for preceding in reversed(prior_lines[:index]):
+                            if preceding.startswith("#EXTINF:"):
+                                title = preceding.partition(",")[2].strip() or title
+                                break
+                        ordered.append((value.replace("\\", "/"), title, None))
+            except (OSError, UnicodeError):
+                ordered = []
+        # Include older files that were not present in the previous M3U, in a stable order.
+        folder = (root / folder_name).resolve()
+        if folder.is_relative_to(root) and folder.is_dir():
+            known = {path.casefold() for path, _, _ in ordered}
+            extra = []
+            for current, dirs, names in os.walk(folder):
+                dirs.sort(key=str.casefold)
+                for name in sorted(names, key=str.casefold):
+                    candidate = (pathlib.Path(current) / name).resolve()
+                    if candidate.suffix.lower() not in AUDIO_EXTS or not candidate.is_file() or not candidate.is_relative_to(root):
+                        continue
+                    relative = candidate.relative_to(root).as_posix()
+                    if relative.casefold() not in known:
+                        extra.append((relative, candidate.stem, None))
+            ordered.extend(extra)
+        for position, (path, title, track_id) in enumerate(ordered, start=1):
+            db.execute("INSERT OR IGNORE INTO playlist_entries(playlist_id,position,path,title,track_id,created) VALUES(?,?,?,?,?,?)",
+                       (playlist_id, position, path, title, track_id, time.time()))
+
+
+def _playlist_m3u_content(playlist_id):
+    entries = _playlist_entries(playlist_id)
+    lines = ["#EXTM3U"]
+    for entry in entries:
+        label = str(entry.get("title") or pathlib.PurePosixPath(entry["path"]).stem).replace("\r", " ").replace("\n", " ")
+        lines.extend((f"#EXTINF:-1,{label}", str(entry["path"]).replace("\\", "/")))
+    return "\n".join(lines) + "\n"
+
+
+def _write_navidrome_playlist():
+    """Write every recommendation M3U using the durable append order."""
+    if not NAVIDROME_PLAYLIST_PATH:
+        return False
+    changed = False
+    playlist_dir = pathlib.Path(NAVIDROME_PLAYLIST_PATH)
+    playlist_dir.mkdir(parents=True, exist_ok=True)
+    with connect() as db:
+        playlists = db.execute("SELECT id,name FROM recommendation_playlists").fetchall()
+    for playlist in playlists:
+        output = playlist_dir / f"{safe_playlist_folder(playlist['name'])}.m3u"
+        content = _playlist_m3u_content(playlist["id"])
+        if output.exists() and output.read_text(encoding="utf-8-sig") == content:
+            continue
+        temporary = output.with_suffix(output.suffix + ".tmp")
+        temporary.write_text(content, encoding="utf-8-sig", newline="\n")
+        os.replace(temporary, output)
+        changed = True
+        log.info("Updated Navidrome playlist %s with %d tracks", playlist["id"], max(0, content.count("#EXTINF:")))
+    legacy_output = playlist_dir / "Last.fm - Recent recommendations.m3u"
+    if legacy_output.exists() and RECENT_PLAYLIST_NAME != legacy_output.stem:
+        legacy_output.unlink(missing_ok=True)
+        changed = True
+    return changed
+
+
+def sync_navidrome_playlist():
+    with playlist_sync_lock:
+        written = _write_navidrome_playlist()
+    if written:
+        navidrome.request_scan()
+
+
+def append_navidrome_playlist_entry(track, local_path):
+    if not track["recommendation_id"]:
+        return False
+    path = pathlib.PurePosixPath(local_path)
+    normalized_path = path.as_posix()
+    try:
+        with playlist_sync_lock:
+            playlist_id = track["playlist_id"]
+            if not playlist_id:
+                with connect() as db:
+                    row = db.execute("SELECT playlist_id FROM recommendation_items WHERE id=?", (track["recommendation_id"],)).fetchone()
+                playlist_id = row["playlist_id"] if row else RECENT_PLAYLIST_ID
+            with connect() as db:
+                playlist = db.execute("SELECT name FROM recommendation_playlists WHERE id=?", (playlist_id,)).fetchone()
+            if not playlist:
+                return False
+            folder_name = safe_playlist_folder(playlist["name"])
+            if not path.parts or path.parts[0] != folder_name:
+                return False
+            _seed_playlist_entries(playlist_id)
+            root = pathlib.Path(DOWNLOAD_DESTINATION_PATH or NAVIDROME_MUSIC_PATH or ".").resolve()
+            candidate = (root / path).resolve()
+            if not candidate.is_relative_to(root) or not candidate.is_file():
+                return False
+            with connect() as db:
+                exists = db.execute("SELECT 1 FROM playlist_entries WHERE playlist_id=? AND path=?", (playlist_id, normalized_path)).fetchone()
+                if not exists:
+                    position = db.execute("SELECT COALESCE(MAX(position),0)+1 FROM playlist_entries WHERE playlist_id=?", (playlist_id,)).fetchone()[0]
+                    db.execute("INSERT INTO playlist_entries(playlist_id,position,path,title,track_id,created) VALUES(?,?,?,?,?,?)",
+                               (playlist_id, position, normalized_path, track["title"], track["id"], time.time()))
+                else:
+                    db.execute("UPDATE playlist_entries SET title=?,track_id=COALESCE(track_id,?) WHERE playlist_id=? AND path=?",
+                               (track["title"], track["id"], playlist_id, normalized_path))
+            playlist_changed = False
+            if NAVIDROME_PLAYLIST_PATH:
+                playlist_dir = pathlib.Path(NAVIDROME_PLAYLIST_PATH)
+                playlist_dir.mkdir(parents=True, exist_ok=True)
+                output = playlist_dir / f"{folder_name}.m3u"
+                content = _playlist_m3u_content(playlist_id)
+                if not output.exists() or output.read_text(encoding="utf-8-sig") != content:
+                    temporary = output.with_suffix(output.suffix + ".tmp")
+                    temporary.write_text(content, encoding="utf-8-sig", newline="\n")
+                    os.replace(temporary, output)
+                    playlist_changed = True
+    except OSError as exc:
+        log.warning("Could not add file to Navidrome playlist: %s", exc)
+        return False
+    if playlist_changed:
+        log.info("Added downloaded file to Navidrome playlist: %s", normalized_path)
+    if playlist_changed:
+        navidrome.request_scan()
+    return True
+
+
+def playlist_payload(playlist_id):
+    with connect() as db:
+        playlist = db.execute("SELECT * FROM recommendation_playlists WHERE id=?", (playlist_id,)).fetchone()
+        if not playlist:
+            return None
+        rows = db.execute("""SELECT ri.*,t.status AS download_status,t.download_state,
+            t.result AS download_result,t.local_path AS track_local_path
+            FROM recommendation_items ri LEFT JOIN tracks t ON t.id=ri.track_id
+            WHERE ri.playlist_id=? ORDER BY ri.position""", (playlist_id,)).fetchall()
+    recommendations = []
+    for row in rows:
+        item = dict(row)
+        item["downloaded_path"] = library_file(item.get("track_local_path")) or library_file(item.get("local_path"))
+        item["available"] = bool(item["downloaded_path"])
+        item["state"] = "available" if item["available"] else item.get("download_status") or "recommended"
+        recommendations.append(item)
+    return {
+        "id": playlist["id"], "name": playlist["name"], "category": playlist["category"],
+        "updated_at": playlist["updated"], "items": recommendations,
+        "downloaded_items": _playlist_entries(playlist_id),
+    }
+
+
+def list_playlists():
+    with connect() as db:
+        playlists = db.execute("""SELECT p.*,(SELECT COUNT(*) FROM recommendation_items ri WHERE ri.playlist_id=p.id)
+            AS recommendation_count FROM recommendation_playlists p ORDER BY name COLLATE NOCASE""").fetchall()
+    return [dict(playlist, downloaded_count=len(_playlist_entries(playlist["id"]))) for playlist in playlists]
+
+
+def delete_playlist(playlist_id):
+    """Удалить плейлист и его M3U. Скачанные аудиофайлы и записи очереди остаются."""
+    with playlist_sync_lock:
+        with connect() as db:
+            playlist = db.execute("SELECT name FROM recommendation_playlists WHERE id=?", (playlist_id,)).fetchone()
+            if not playlist:
+                return False
+            db.execute("UPDATE tracks SET playlist_id=NULL,recommendation_id=NULL WHERE playlist_id=?", (playlist_id,))
+            db.execute("DELETE FROM playlist_entries WHERE playlist_id=?", (playlist_id,))
+            db.execute("DELETE FROM recommendation_items WHERE playlist_id=?", (playlist_id,))
+            db.execute("DELETE FROM recommendation_playlists WHERE id=?", (playlist_id,))
+        if NAVIDROME_PLAYLIST_PATH:
+            output = pathlib.Path(NAVIDROME_PLAYLIST_PATH) / f"{safe_playlist_folder(playlist['name'])}.m3u"
+            try:
+                output.unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning("Could not delete playlist file %s: %s", output, exc)
+    navidrome.request_scan()
+    return True
