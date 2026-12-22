@@ -16,10 +16,10 @@ def peer_response(name=FILE, username="peer"):
 
 def test_downloaded_survives_restart_and_settings_are_kept(client, add_track):
     add_track(status="downloaded", local_path="Загрузки/Feather.mp3", **SOURCE)
-    client.put("/api/settings", json={"download_max_retries": 3, "download_stall_seconds": 5})
+    client.put("/api/settings", json={"download_max_retries": 3, "download_stall_seconds": 7})
     db.init_db()
     assert get_track("t")["status"] == "downloaded"
-    assert (settings()["download_max_retries"], settings()["download_stall_seconds"]) == (3, 5)
+    assert (settings()["download_max_retries"], settings()["download_stall_seconds"]) == (3, 7)
 
 
 def test_old_database_is_migrated_once(client, add_track):
@@ -27,11 +27,10 @@ def test_old_database_is_migrated_once(client, add_track):
     items = playlists.store_recommendation_playlist([{"artist": "A", "title": "B"}], "p", "P", "x")
     with connect() as conn:
         conn.execute("UPDATE recommendation_items SET track_id='gone'")
-        conn.execute("UPDATE settings SET value='5' WHERE key='download_stall_seconds'")
         conn.execute("PRAGMA user_version=0")
     db.init_db()
     assert get_track("done")["status"] == "downloaded"
-    assert settings()["download_stall_seconds"] == 600
+    assert settings()["download_stall_seconds"] == 5
     assert playlists.queue_recommendations(items)["added"] == 1
 
 
@@ -133,11 +132,11 @@ def test_missing_transfer(client, slskd, add_track, monkeypatch, base):
 
 
 def test_stalled_peer_is_replaced_only_after_timeout(client, slskd, add_track):
-    add_track(status="download_queued", download_id="1", download_requested_at=time.time() - 60, **SOURCE)
+    add_track(status="download_queued", download_id="1", download_requested_at=time.time() - 1, **SOURCE)
     slskd.transfers = [{"username": "peer", "id": "1", "filename": FILE, "state": "Queued, Remotely"}]
     downloads.poll_transfers()
     assert get_track("t")["status"] == "download_queued"
-    db.update_track("t", download_requested_at=time.time() - 601)
+    db.update_track("t", download_requested_at=time.time() - 6)
     downloads.poll_transfers()
     assert get_track("t")["status"] == "retry_queued"
     assert ("DELETE", "/transfers/downloads/peer/1") in slskd.calls
@@ -252,3 +251,12 @@ def test_retry_keeps_search_only_mode(client, add_track):
     add_track(status="found", download_enabled=0, **SOURCE)
     client.post("/api/tracks/t/retry")
     assert (get_track("t")["status"], get_track("t")["download_enabled"]) == ("queued", 0)
+
+
+@pytest.mark.parametrize("version,before,after", [(1, "600", 5), (1, "90", 90), (2, "600", 600)])
+def test_stall_default_of_006_is_reverted_once(client, version, before, after):
+    db.save_settings({"download_stall_seconds": before})
+    with connect() as conn:
+        conn.execute(f"PRAGMA user_version={version}")
+    db.init_db()
+    assert settings()["download_stall_seconds"] == after

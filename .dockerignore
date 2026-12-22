@@ -6,6 +6,5 @@
 *.pyc
 *.db
 *.sqlite*
-android-player
 tests
 .pytest_cache

@@ -6,7 +6,7 @@ import time
 from . import config
 from .config import DEFAULTS, RUNNING_SEARCHES, sql_list
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def connect():
@@ -83,8 +83,13 @@ def init_db():
             END""")
         for key, value in {**DEFAULTS, "paused": "false"}.items():
             db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)", (key, str(value)))
-        if db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version < 1:
             _migrate_to_1(db)
+        if version == 1:
+            # Выпуск 0.06 заменил ожидание пира с 5 на 600 секунд; возвращаем прежнее значение.
+            db.execute("UPDATE settings SET value='5' WHERE key='download_stall_seconds' AND value='600'")
+        if version < SCHEMA_VERSION:
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         _recover_interrupted(db)
 
@@ -103,9 +108,6 @@ def _migrate_to_1(db):
         WHERE status='downloaded' AND download_state IS NULL AND COALESCE(local_path,'')=''""")
     db.execute("""UPDATE recommendation_items SET track_id=NULL
         WHERE track_id IS NOT NULL AND track_id NOT IN (SELECT id FROM tracks)""")
-    # Пять секунд были прежним значением по умолчанию и слишком малы для очередей Soulseek.
-    db.execute("UPDATE settings SET value=? WHERE key='download_stall_seconds' AND value='5'",
-               (str(config.DEFAULT_STALL_SECONDS),))
 
 
 def _recover_interrupted(db):

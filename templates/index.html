@@ -13,7 +13,7 @@
     <div class="brand"><span class="logo" aria-hidden="true">♫</span><h1>Треклист <span>→</span> slskd</h1></div>
     <div class="top-actions">
       <span class="connection" id="connection" role="status">Подключение…</span>
-      <span class="version-label">v0.06</span>
+      <span class="version-label">v0.07</span>
       <button class="icon-button" id="settings-open" aria-label="Настройки" aria-expanded="false" aria-controls="settings-panel" title="Настройки">⚙</button>
     </div>
   </header>
@@ -143,7 +143,7 @@
       <label>Совпадение, %<input name="retry_match_threshold" type="number" min="10" max="90" required></label>
     </div>
     <h3>Скачивание</h3>
-    <label>Сколько ждать очереди у пира, сек<input name="download_stall_seconds" type="number" min="1" max="86400" required><small>Затем приложение ищет другой источник. Очереди в Soulseek обычно длятся минуты.</small></label>
+    <label>Сколько ждать очереди у пира, сек<input name="download_stall_seconds" type="number" min="1" max="86400" required><small>Затем приложение ищет другой источник. Меньше — быстрее, больше — выше шанс дождаться лучшего файла.</small></label>
     <label>Сколько раз менять источник<input name="download_max_retries" type="number" min="1" max="5" required></label>
     <button class="primary full">Сохранить настройки</button>
   </form>

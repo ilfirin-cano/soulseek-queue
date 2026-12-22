@@ -16,7 +16,7 @@ os.environ.update(
     DB_PATH=str(BASE / "tracks.db"), SLSKD_URL="http://slskd.test", SLSKD_API_KEY="key",
     SLSKD_DOWNLOADS_PATH=str(BASE / "downloads"), DOWNLOAD_DESTINATION_PATH=str(BASE / "playlists"),
     NAVIDROME_MUSIC_PATH=str(BASE / "playlists"), NAVIDROME_PLAYLIST_PATH=str(BASE / "playlists"),
-    NAVIDROME_URL="", DOWNLOAD_STALL_SECONDS="600")
+    NAVIDROME_URL="", DOWNLOAD_STALL_SECONDS="5")
 
 
 class FakeSlskd:

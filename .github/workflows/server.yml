@@ -1,9 +1,7 @@
 name: Server
 on:
   push:
-    paths-ignore: ["android-player/**"]
   pull_request:
-    paths-ignore: ["android-player/**"]
   workflow_dispatch:
 permissions:
   contents: read

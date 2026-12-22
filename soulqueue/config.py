@@ -2,7 +2,8 @@
 import os
 
 DB_PATH = os.environ.get("DB_PATH", "/data/tracks.db")
-DEFAULT_STALL_SECONDS = 600
+# Сервис рассчитан на скорость: медленный пир сразу меняется на другого.
+DEFAULT_STALL_SECONDS = 5
 DEFAULTS = {
     "slskd_url": os.environ.get("SLSKD_URL", "http://slskd:5030").rstrip("/"),
     "api_key": os.environ.get("SLSKD_API_KEY", ""),
