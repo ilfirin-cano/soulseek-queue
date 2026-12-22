@@ -23,7 +23,7 @@ class Api {
 
     private fun md5(s: String): String = MessageDigest.getInstance("MD5").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
 
-    private fun subsonic(method: String, params: Map<String, String> = emptyMap()): JSONObject {
+    private fun subsonicUrl(method: String, params: Map<String, String>): String {
         require(navUrl.isNotBlank()) { "Укажите адрес Navidrome" }
         val salt = UUID.randomUUID().toString().replace("-", "").take(12)
         val url = (navUrl.trimEnd('/') + "/rest/$method.view").toHttpUrl().newBuilder()
@@ -31,7 +31,11 @@ class Api {
             .addQueryParameter("s", salt).addQueryParameter("v", "1.16.1")
             .addQueryParameter("c", "SoulseekPlayer").addQueryParameter("f", "json")
         params.forEach { (k, v) -> url.addQueryParameter(k, v) }
-        val request = Request.Builder().url(url.build()).get().build()
+        return url.build().toString()
+    }
+
+    private fun subsonic(method: String, params: Map<String, String> = emptyMap()): JSONObject {
+        val request = Request.Builder().url(subsonicUrl(method, params)).get().build()
         http.newCall(request).execute().use { response ->
             if (!response.isSuccessful) error("Navidrome HTTP ${response.code}")
             val root = JSONObject(response.body?.string().orEmpty()).getJSONObject("subsonic-response")
@@ -61,9 +65,10 @@ class Api {
 
     fun setStar(track: Track, starred: Boolean) { subsonic(if (starred) "star" else "unstar", mapOf("id" to track.id)) }
 
-    fun streamUrl(track: Track): String {
-        val salt = UUID.randomUUID().toString().replace("-", "").take(12)
-        return navUrl.trimEnd('/') + "/rest/stream.view?u=$username&t=${md5(password + salt)}&s=$salt&v=1.16.1&c=SoulseekPlayer&id=${track.id}"
+    fun streamUrl(track: Track): String = subsonicUrl("stream", mapOf("id" to track.id))
+
+    fun coverUrl(coverId: String?): String? = coverId?.let { id ->
+        runCatching { subsonicUrl("getCoverArt", mapOf("id" to id, "size" to "300")) }.getOrNull()
     }
 
     fun recommendations(mode: String, limit: Int = 25, query: String = "", artist: String = "", period: String = "overall"): List<JSONObject> {

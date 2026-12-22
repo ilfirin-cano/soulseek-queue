@@ -1,0 +1,165 @@
+"""SQLite: схема, миграции, настройки и запись состояния треков."""
+import os
+import sqlite3
+import time
+
+from . import config
+from .config import DEFAULTS, RUNNING_SEARCHES, sql_list
+
+SCHEMA_VERSION = 1
+
+
+def connect():
+    os.makedirs(os.path.dirname(config.DB_PATH) or ".", exist_ok=True)
+    db = sqlite3.connect(config.DB_PATH, timeout=20)
+    db.row_factory = sqlite3.Row
+    return db
+
+
+ADDED_COLUMNS = {
+    "first_pass_seconds": "REAL",
+    "search_seconds_total": "REAL NOT NULL DEFAULT 0",
+    "search_started_at": "REAL",
+    "batch_id": "TEXT",
+    "download_enabled": "INTEGER NOT NULL DEFAULT 1",
+    "download_id": "TEXT",
+    "download_requested_at": "REAL",
+    "download_state": "TEXT",
+    "filesize": "INTEGER NOT NULL DEFAULT 0",
+    "recommendation_id": "TEXT",
+    "local_path": "TEXT",
+    "move_attempts": "INTEGER NOT NULL DEFAULT 0",
+    "download_state_since": "REAL",
+    "download_attempted_sources": "TEXT NOT NULL DEFAULT '[]'",
+    "download_retry_count": "INTEGER NOT NULL DEFAULT 0",
+    "playlist_id": "TEXT",
+    "download_percent": "REAL",
+    "bitrate": "INTEGER",
+    "candidates": "TEXT NOT NULL DEFAULT '[]'",
+}
+
+
+def init_db():
+    with connect() as db:
+        db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        db.execute("""CREATE TABLE IF NOT EXISTS tracks (
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, query TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'queued', pass INTEGER NOT NULL DEFAULT 1,
+            search_id TEXT, result TEXT, username TEXT, filename TEXT, error TEXT,
+            created REAL NOT NULL, updated REAL NOT NULL,
+            first_pass_seconds REAL, search_seconds_total REAL NOT NULL DEFAULT 0,
+            search_started_at REAL, batch_id TEXT, download_enabled INTEGER NOT NULL DEFAULT 1,
+            download_id TEXT, download_requested_at REAL, download_state TEXT,
+            filesize INTEGER NOT NULL DEFAULT 0, local_path TEXT,
+            move_attempts INTEGER NOT NULL DEFAULT 0,
+            download_state_since REAL,
+            download_attempted_sources TEXT NOT NULL DEFAULT '[]',
+            download_retry_count INTEGER NOT NULL DEFAULT 0,
+            playlist_id TEXT)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS recommendation_playlists (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL,
+            updated REAL NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS recommendation_items (
+            id TEXT PRIMARY KEY, playlist_id TEXT NOT NULL, artist TEXT NOT NULL,
+            title TEXT NOT NULL, match REAL, source TEXT, url TEXT, position INTEGER NOT NULL,
+            track_id TEXT, local_path TEXT, created REAL NOT NULL,
+            FOREIGN KEY(playlist_id) REFERENCES recommendation_playlists(id),
+            FOREIGN KEY(track_id) REFERENCES tracks(id))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS playlist_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            playlist_id TEXT NOT NULL, position INTEGER NOT NULL,
+            path TEXT NOT NULL, title TEXT NOT NULL, track_id TEXT,
+            created REAL NOT NULL, UNIQUE(playlist_id,path),
+            FOREIGN KEY(playlist_id) REFERENCES recommendation_playlists(id),
+            FOREIGN KEY(track_id) REFERENCES tracks(id))""")
+        existing = {row["name"] for row in db.execute("PRAGMA table_info(tracks)")}
+        for name, definition in ADDED_COLUMNS.items():
+            if name not in existing:
+                db.execute(f"ALTER TABLE tracks ADD COLUMN {name} {definition}")
+        # Рекомендация не должна ссылаться на удалённую запись очереди: иначе её нельзя добавить снова.
+        db.execute("""CREATE TRIGGER IF NOT EXISTS tracks_unlink AFTER DELETE ON tracks BEGIN
+            UPDATE recommendation_items SET track_id=NULL WHERE track_id=OLD.id;
+            UPDATE playlist_entries SET track_id=NULL WHERE track_id=OLD.id;
+            END""")
+        for key, value in {**DEFAULTS, "paused": "false"}.items():
+            db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)", (key, str(value)))
+        if db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+            _migrate_to_1(db)
+            db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        _recover_interrupted(db)
+
+
+def _migrate_to_1(db):
+    """Одноразовый перевод базы версий до 0.06."""
+    db.execute("""UPDATE tracks SET playlist_id=(SELECT playlist_id FROM recommendation_items ri
+        WHERE ri.id=tracks.recommendation_id) WHERE playlist_id IS NULL AND recommendation_id IS NOT NULL""")
+    db.execute("UPDATE tracks SET batch_id=CAST(created AS TEXT) WHERE batch_id IS NULL")
+    # Старые выпуски при каждом запуске возвращали скачанные треки в ожидание.
+    db.execute("""UPDATE tracks SET status='downloaded' WHERE status='download_queued'
+        AND (COALESCE(local_path,'')<>'' OR download_state LIKE '%Completed%Succeeded%')""")
+    # Самые первые выпуски называли «downloaded» файл, лишь принятый в очередь slskd.
+    db.execute("""UPDATE tracks SET status='download_queued',
+        download_requested_at=COALESCE(download_requested_at,updated)
+        WHERE status='downloaded' AND download_state IS NULL AND COALESCE(local_path,'')=''""")
+    db.execute("""UPDATE recommendation_items SET track_id=NULL
+        WHERE track_id IS NOT NULL AND track_id NOT IN (SELECT id FROM tracks)""")
+    # Пять секунд были прежним значением по умолчанию и слишком малы для очередей Soulseek.
+    db.execute("UPDATE settings SET value=? WHERE key='download_stall_seconds' AND value='5'",
+               (str(config.DEFAULT_STALL_SECONDS),))
+
+
+def _recover_interrupted(db):
+    """Вернуть в очередь работу, прерванную остановкой контейнера."""
+    # updated — последнее известное время: простой контейнера во время поиска не засчитывается.
+    db.execute(f"""UPDATE tracks SET
+        search_seconds_total=search_seconds_total+MAX(0,updated-COALESCE(search_started_at,updated)),
+        search_started_at=NULL, search_id=NULL,
+        status=CASE WHEN pass=2 THEN 'retry_queued' WHEN pass=3 THEN 'sequential_queued' ELSE 'queued' END
+        WHERE status IN {sql_list(RUNNING_SEARCHES)}""")
+    # Файл выбран, но процесс остановился до передачи в slskd: монитор загрузок передаст его.
+    db.execute("""UPDATE tracks SET status='download_queuing' WHERE status='found' AND download_enabled=1
+        AND username IS NOT NULL AND filename IS NOT NULL""")
+
+
+def settings():
+    with connect() as db:
+        result = {r["key"]: r["value"] for r in db.execute("SELECT key,value FROM settings")}
+    for key in ("search_seconds", "retry_seconds", "concurrency", "match_threshold", "retry_match_threshold",
+                "download_stall_seconds", "download_max_retries"):
+        result[key] = int(result[key])
+    result["download_stall_seconds"] = max(1, min(config.MAX_STALL_SECONDS, result["download_stall_seconds"]))
+    result["download_max_retries"] = max(1, min(5, result["download_max_retries"]))
+    for key in ("retry_enabled", "burst_searches", "paused"):
+        result[key] = result[key].lower() == "true"
+    return result
+
+
+def save_settings(values):
+    with connect() as db:
+        db.executemany("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                       [(key, str(value)) for key, value in values.items()])
+
+
+def get_track(track_id):
+    with connect() as db:
+        return db.execute("SELECT * FROM tracks WHERE id=?", (track_id,)).fetchone()
+
+
+def update_track(track_id, only_status=None, only_source=None, **values):
+    """Записать поля трека; вернуть False, если трек удалён или уже изменён.
+
+    only_status и only_source (username, filename) защищают действия пользователя
+    от фонового потока, который работает со старым снимком записи.
+    """
+    values["updated"] = time.time()
+    where, args = "id=?", [track_id]
+    if only_status:
+        where += f" AND status IN ({','.join('?' for _ in only_status)})"
+        args += only_status
+    if only_source:
+        where += " AND username IS ? AND filename IS ?"
+        args += only_source
+    with connect() as db:
+        cursor = db.execute("UPDATE tracks SET " + ",".join(f"{key}=?" for key in values) + " WHERE " + where,
+                            [*values.values(), *args])
+        return cursor.rowcount > 0

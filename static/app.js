@@ -1,38 +1,575 @@
-const $=s=>document.querySelector(s), input=$('#track-input'), settingsPanel=$('#settings-panel');
-let recommendationItems=[];
-const labels={queued:'В очереди',staged:'Отложено',claimed:'Подготовка',searching:'Поиск',retry_wait:'Повторный поиск · после очереди',retry_queued:'Повторный поиск',retrying:'Повторный поиск',error_queued:'Проверка ошибки · после повторов',sequential_queued:'Проверка ошибки',sequential_searching:'Проверка ошибки',found:'Найдено',download_queuing:'Передача в slskd',download_queued:'Ожидает скачивания',downloading:'Скачивается',downloaded:'Скачано',download_error:'Ошибка скачивания',not_found:'Совпадений нет',error:'Ошибка'};
-function toast(text){const el=$('#toast');el.textContent=text;el.classList.add('show');setTimeout(()=>el.classList.remove('show'),3000)}
-input.addEventListener('input',()=>{const n=input.value.split('\n').filter(x=>x.trim()).length;$('#line-count').textContent=`${n} ${n===1?'трек':n>1&&n<5?'трека':'треков'}`});
-async function addTracks(download){const b=download?$('#add-button'):$('#search-only-button');b.disabled=true;try{const r=await fetch('/api/tracks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tracks:input.value,download})});const d=await r.json();if(!r.ok)throw Error(d.error);input.value='';input.dispatchEvent(new Event('input'));toast(`${download?'Добавлено в очередь':'Поиск без скачивания'}: ${d.added}${d.resumed?' · поиск возобновлён':''}`);refresh()}catch(e){toast(e.message)}finally{b.disabled=false}}
-$('#add-button').onclick=()=>addTracks(true);$('#search-only-button').onclick=()=>addTracks(false);
-$('#download-found-button').onclick=async()=>{const r=await fetch('/api/tracks/download-found',{method:'POST'}),d=await r.json();toast(`Передано на скачивание: ${d.queued}`);refresh()};
-$('#clear-button').onclick=async()=>{await fetch('/api/tracks',{method:'DELETE'});toast('Завершённые записи очищены');refresh()};
-$('#stop-clear-button').onclick=async()=>{const b=$('#stop-clear-button');b.disabled=true;try{const r=await fetch('/api/tracks/stop-clear',{method:'POST'}),d=await r.json();if(!r.ok)throw Error(d.error||'Не удалось остановить поиск');toast('Поиск остановлен · очередь и результаты очищены');refresh()}catch(e){toast(e.message)}finally{b.disabled=false}};
-$('#start-staged-button').onclick=async()=>{const r=await fetch('/api/tracks/start-staged',{method:'POST'}),d=await r.json();toast(d.started?`Запущено поисков: ${d.started}`:'Нет отложенных треков');refresh()};
-$('#control-button').onclick=async()=>{const b=$('#control-button'),stop=b.dataset.paused!=='true';b.disabled=true;try{const r=await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:stop?'stop':'resume'})}),d=await r.json();if(!r.ok)throw Error(d.error);syncControl(d.paused);toast(d.paused?'Поиск остановлен':'Поиск возобновлён');refresh()}catch(e){toast(e.message)}finally{b.disabled=false}};
-function syncControl(paused){const b=$('#control-button');b.dataset.paused=String(paused);b.textContent=paused?'Возобновить поиск':'Остановить поиск';b.classList.toggle('paused',paused)}
-function closeSettings(){settingsPanel.classList.remove('open');settingsPanel.setAttribute('aria-hidden','true')}
-$('#settings-open').onclick=async()=>{if(settingsPanel.classList.contains('open')){closeSettings();return}const s=await fetch('/api/settings').then(r=>r.json()),f=$('#settings-form');for(const k of ['slskd_url','search_seconds','retry_seconds','concurrency','match_threshold','retry_match_threshold','download_stall_seconds','download_max_retries'])f.elements[k].value=s[k];f.elements.retry_enabled.checked=s.retry_enabled;f.elements.burst_searches.checked=s.burst_searches;f.elements.api_key.value='';f.elements.api_key.placeholder=s.api_key_set?'Ключ сохранён · введите новый, чтобы заменить':'Оставьте пустым, чтобы не менять';settingsPanel.classList.add('open');settingsPanel.setAttribute('aria-hidden','false')};
-$('#settings-close').onclick=closeSettings;document.addEventListener('keydown',e=>{if(e.key==='Escape')closeSettings()});
-$('#settings-form').onsubmit=async e=>{e.preventDefault();const f=e.currentTarget,d=Object.fromEntries(new FormData(f));d.retry_enabled=f.elements.retry_enabled.checked;d.burst_searches=f.elements.burst_searches.checked;const r=await fetch('/api/settings',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}),v=await r.json();if(!r.ok)return toast(v.error);closeSettings();toast('Настройки сохранены')};
-function formatSeconds(value){if(!Number.isFinite(value)||value<0)return '—';if(value<60)return `${value.toFixed(1)} с`;const minutes=Math.floor(value/60),seconds=Math.floor(value%60);return `${minutes} мин ${seconds} с`}
-function activeElapsed(t){return ['searching','retrying','sequential_searching'].includes(t.status)&&t.search_started_at?Math.max(0,Date.now()/1000-t.search_started_at):0}
-function rowResult(t){const base=t.error||t.result||(t.pass===2?'Повторный поиск':'—'),elapsed=activeElapsed(t),first=t.first_pass_seconds==null?(t.pass===1&&elapsed?`${formatSeconds(elapsed)} (идёт)`:'—'):formatSeconds(t.first_pass_seconds),total=(Number(t.search_seconds_total)||0)+elapsed;if(t.first_pass_seconds==null&&!elapsed&&total===0)return base;return `${base} · 1-й проход ${first} · всего ${formatSeconds(total)}`}
-function sumSeconds(values){return values.length?formatSeconds(values.reduce((sum,value)=>sum+value,0)):'—'}
-async function refresh(){try{const [rows,control]=await Promise.all([fetch('/api/tracks').then(r=>r.json()),fetch('/api/control').then(r=>r.json())]),list=$('#track-list');syncControl(control.paused);const counts={pending:0,staged:0,active:0,done:0,missed:0,found:0},firstTimes=[],totalTimes=[];for(const t of rows){if(['queued','staged','claimed','retry_wait','retry_queued','error_queued','sequential_queued'].includes(t.status))counts.pending++;if(t.status==='staged')counts.staged++;if(['searching','retrying','sequential_searching','download_queuing','download_queued','downloading'].includes(t.status))counts.active++;if(t.status==='downloaded')counts.done++;if(['not_found','error','download_error'].includes(t.status))counts.missed++;if(t.status==='found')counts.found++;const elapsed=activeElapsed(t);if(t.first_pass_seconds!=null)firstTimes.push(Number(t.first_pass_seconds));else if(t.pass===1&&elapsed)firstTimes.push(elapsed);const total=(Number(t.search_seconds_total)||0)+elapsed;if(total>0)totalTimes.push(total)}$('#stat-pending').textContent=counts.pending;$('#stat-active').textContent=counts.active;$('#stat-done').textContent=counts.done;$('#stat-missed').textContent=counts.missed;$('#stat-found').textContent=counts.found;$('#stat-first-pass').textContent=sumSeconds(firstTimes);$('#stat-total-time').textContent=sumSeconds(totalTimes);const dl=$('#download-found-button');dl.hidden=counts.found===0;dl.textContent=`Скачать найденное · ${counts.found}`;const start=$('#start-staged-button');start.hidden=counts.staged===0;start.textContent=`Запустить отложенные · ${counts.staged}`;if(!rows.length){list.innerHTML='<div class="empty"><span>♫</span><p>Здесь появятся добавленные треки</p></div>';return}list.innerHTML=rows.map(t=>`<div class="row"><div class="track-name" title="${esc(t.title)}">${esc(t.title)}</div><span class="badge ${t.status}">${labels[t.status]||t.status}</span><div class="result" title="${esc(rowResult(t))}">${esc(rowResult(t))}</div></div>`).join('')}catch(e){}}
-function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+'use strict';
+const $ = selector => document.querySelector(selector);
+const PAGE = 100;
+const REFRESH_MS = 2500;
 
-document.querySelectorAll('.tab-button').forEach(btn=>btn.onclick=()=>{const last=btn.dataset.tab==='lastfm';document.querySelectorAll('.tab-button').forEach(x=>x.classList.toggle('active',x===btn));$('#queue-view').hidden=last;$('#lastfm-view').hidden=!last;if(last)loadLastfmConfig()});
-async function loadLastfmConfig(){try{const c=await fetch('/api/lastfm/config').then(r=>r.json());$('#lastfm-connection').textContent=c.connected?`Подключён: ${c.username}`:'Last.fm не подключён';const form=$('#lastfm-form');form.elements.api_key.value='';form.elements.shared_secret.value='';form.elements.api_key.placeholder=c.api_key_set?'API key сохранён · введите новый для замены':'API key из last.fm/api/account';form.elements.shared_secret.placeholder=c.secret_set?'Shared Secret сохранён · введите новый для замены':'Shared Secret из last.fm/api/account';form.elements.username.value=c.username||'';$('#lastfm-finish').hidden=!c.auth_pending}catch(e){}}
-$('#lastfm-form').onsubmit=async e=>{e.preventDefault();const f=e.currentTarget,d=Object.fromEntries(new FormData(f));try{const r=await fetch('/api/lastfm/config',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}),v=await r.json();if(!r.ok)throw Error(v.error);f.elements.api_key.value='';f.elements.shared_secret.value='';toast('Доступ Last.fm сохранён');loadLastfmConfig()}catch(err){toast(err.message)}};
-$('#lastfm-connect').onclick=async()=>{const win=window.open('about:blank','lastfm-auth');try{const r=await fetch('/api/lastfm/auth/start',{method:'POST'}),d=await r.json();if(!r.ok)throw Error(d.error);if(win)win.location=d.url;else location.href=d.url;$('#lastfm-finish').hidden=false;toast('Разрешите доступ приложению на странице Last.fm, затем вернитесь сюда')}catch(e){if(win)win.close();toast(e.message)}};
-$('#lastfm-finish').onclick=async()=>{const b=$('#lastfm-finish');b.disabled=true;try{const r=await fetch('/api/lastfm/auth/complete',{method:'POST'}),d=await r.json();if(!r.ok)throw Error(d.error);toast(`Last.fm подключён: ${d.username}`);await loadLastfmConfig()}catch(e){toast(e.message)}finally{b.disabled=false}};
-$('#lastfm-disconnect').onclick=async()=>{await fetch('/api/lastfm/session',{method:'DELETE'});toast('Last.fm отключён');loadLastfmConfig()};
-function updateRecommendationFields(){const mode=$('#lastfm-mode').value,personal=['top_tracks','recent_tracks','loved_tracks','top_artists'].includes(mode);$('#period-field').hidden=!['top_tracks','top_artists'].includes(mode);$('#genre-field').hidden=!mode.startsWith('genre_');$('#artist-field').hidden=mode!=='similar_track'&&mode!=='similar_artist';$('#track-field').hidden=mode!=='similar_track'}
-$('#lastfm-mode').onchange=updateRecommendationFields;
-async function loadRecommendations(payload,caption){const button=$('#load-recommendations');button.disabled=true;$('#recommendation-caption').textContent='Загружаю рекомендации…';$('#recommendation-results').innerHTML='<div class="empty"><p>Обращаюсь к Last.fm…</p></div>';try{const r=await fetch('/api/lastfm/recommendations',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),data=await r.json();if(!r.ok)throw Error(data.error);recommendationItems=data.items||[];$('#recommendation-caption').textContent=`${caption} · ${recommendationItems.length}`;$('#queue-recommendations').hidden=!recommendationItems.length;$('#stage-recommendations').hidden=!recommendationItems.length;if(!recommendationItems.length){$('#recommendation-results').innerHTML='<div class="empty"><p>Last.fm не вернул рекомендации для этого запроса.</p></div>';return}$('#recommendation-results').innerHTML=recommendationItems.map((item,i)=>`<label class="recommendation-row"><input type="checkbox" data-rec-index="${i}" checked><span class="recommendation-name">${esc(item.artist)}${item.title?' — '+esc(item.title):''}</span><span class="recommendation-source">${esc(item.source||'Last.fm')}${item.match?` · ${Math.round(Number(item.match)*100)}%`:''}</span>${item.url?`<a href="${esc(item.url)}" target="_blank" rel="noopener">Last.fm ↗</a>`:''}</label>`).join('')}catch(e){recommendationItems=[];$('#queue-recommendations').hidden=true;$('#stage-recommendations').hidden=true;$('#recommendation-caption').textContent='Не удалось получить рекомендации';$('#recommendation-results').innerHTML=`<div class="empty"><p>${esc(e.message)}</p></div>`}finally{button.disabled=false}}
-$('#load-recommendations').onclick=()=>{const mode=$('#lastfm-mode').value,payload={mode,period:$('#lastfm-period').value,limit:$('#lastfm-limit').value,query:'',artist:''};if(mode.startsWith('genre_'))payload.query=$('#genre-query').value;if(mode==='similar_artist')payload.query=$('#similar-artist').value;if(mode==='similar_track'){payload.query=$('#similar-query').value;payload.artist=$('#similar-artist').value}loadRecommendations(payload,$('#lastfm-mode').selectedOptions[0].textContent)};
-async function transferRecommendations(start){const selected=[...document.querySelectorAll('[data-rec-index]:checked')].map(x=>recommendationItems[Number(x.dataset.recIndex)]).filter(Boolean).map(item=>({item,line:item.title?`${item.artist} - ${item.title}`:item.artist})).filter(x=>x.line);if(!selected.length)return toast('Выберите рекомендации');const button=start?$('#queue-recommendations'):$('#stage-recommendations');button.disabled=true;try{const payload={tracks:selected.map(x=>x.line).join('\n'),download:true,start};if(selected.some(x=>x.item.id))payload.recommendation_ids=selected.map(x=>x.item.id||null);const r=await fetch('/api/tracks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),d=await r.json();if(!r.ok)throw Error(d.error);toast(start?`Добавлено и запущено: ${d.added}${d.skipped?` · уже в очереди: ${d.skipped}`:''}`:`Отложено в очереди: ${d.added}`);$('.tab-button[data-tab="queue"]').click();refresh()}catch(e){toast(e.message)}finally{button.disabled=false}}
-$('#queue-recommendations').onclick=()=>transferRecommendations(true);$('#stage-recommendations').onclick=()=>transferRecommendations(false);
-updateRecommendationFields();refresh();setInterval(refresh,2500);
+const LABELS = {
+  queued: 'В очереди', staged: 'Отложено', claimed: 'Подготовка', searching: 'Поиск',
+  retry_wait: 'Повтор после очереди', retry_queued: 'Ждёт повтора', retrying: 'Повторный поиск',
+  error_queued: 'Повтор после ошибки', sequential_queued: 'Ждёт повтора', sequential_searching: 'Повторный поиск',
+  found: 'Найдено', download_queuing: 'Передача в slskd', download_queued: 'Ждёт скачивания', downloading: 'Скачивается',
+  downloaded: 'Скачано', download_error: 'Ошибка скачивания', not_found: 'Не найдено', error: 'Ошибка поиска',
+  recommended: 'Не в очереди', available: 'Скачано',
+};
+const BADGES = {
+  searching: 'searching', retrying: 'searching', sequential_searching: 'searching', found: 'found',
+  retry_wait: 'repeat', retry_queued: 'repeat', error_queued: 'repeat', sequential_queued: 'repeat',
+  download_queuing: 'downloading', download_queued: 'downloading', downloading: 'downloading',
+  downloaded: 'downloaded', available: 'available', staged: 'staged', not_found: 'not_found',
+  error: 'failed', download_error: 'failed',
+};
+const GROUPS = [
+  ['', 'Все'], ['waiting', 'Ждут'], ['searching', 'Ищем'], ['downloading', 'Качаем'],
+  ['downloaded', 'Скачано'], ['found', 'Найдено'], ['not_found', 'Нет файла'], ['failed', 'Ошибки'],
+];
+const RETRYABLE = ['not_found', 'error', 'download_error', 'found'];
+const SWITCHABLE = ['found', 'not_found', 'download_error', 'download_queued', 'downloading'];
 
+/* Общее */
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, char => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[char]));
+}
+function plural(count, one, few, many) {
+  const tens = count % 100, units = count % 10;
+  return `${count} ${tens > 10 && tens < 20 ? many : units === 1 ? one : units > 1 && units < 5 ? few : many}`;
+}
+const tracksWord = count => plural(count, 'трек', 'трека', 'треков');
+function formatSeconds(value) {
+  if (value < 60) return `${Math.round(value)} с`;
+  const minutes = Math.floor(value / 60);
+  return minutes < 60 ? `${minutes} мин ${Math.floor(value % 60)} с` : `${Math.floor(minutes / 60)} ч ${minutes % 60} мин`;
+}
+const formatSize = bytes => bytes ? `${(bytes / 1048576).toFixed(1)} МБ` : '';
+const formatLength = seconds => seconds ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : '';
+const baseName = path => String(path || '').split(/[\\/]/).pop();
+function fileInfo(filename, bitrate, size, length) {
+  const extension = filename.includes('.') ? filename.split('.').pop().toUpperCase() : '';
+  return [extension, bitrate ? `${bitrate} кбит/с` : '', formatLength(length), formatSize(size)].filter(Boolean).join(' · ');
+}
+
+let toastTimer;
+function toast(text, isError = false) {
+  const element = $('#toast');
+  clearTimeout(toastTimer);
+  /* Открытый dialog перекрывает остальную страницу, поэтому уведомление показываем внутри него. */
+  (document.querySelector('dialog[open]') || document.body).append(element);
+  element.textContent = text;
+  element.classList.toggle('error', isError);
+  element.classList.add('show');
+  toastTimer = setTimeout(() => element.classList.remove('show'), isError ? 6000 : 3500);
+}
+async function request(path, {method = 'GET', body} = {}) {
+  let response;
+  try {
+    response = await fetch(path, {method, headers: body ? {'Content-Type': 'application/json'} : {}, body: body ? JSON.stringify(body) : undefined});
+  } catch {
+    throw Error('Сервер приложения недоступен');
+  }
+  const data = await response.json().catch(() => null);
+  if (!response.ok || data === null) throw Error(data?.error || `Ошибка сервера: HTTP ${response.status}`);
+  return {data, response};
+}
+const api = async (path, options) => (await request(path, options)).data;
+/* Выполнить действие кнопки: заблокировать её и показать ошибку, если она случилась. */
+async function act(button, action) {
+  if (button) button.disabled = true;
+  try {
+    await action();
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+/* Диалог подтверждения; с field возвращает введённый текст, иначе true. При отмене — null. */
+function ask({title, text = '', ok, danger = false, field, value = ''}) {
+  const dialog = $('#confirm-dialog'), input = $('#confirm-input');
+  $('#confirm-title').textContent = title;
+  $('#confirm-text').textContent = text;
+  $('#confirm-ok').textContent = ok;
+  $('#confirm-ok').className = danger ? 'danger' : 'primary';
+  $('#confirm-field').hidden = !field;
+  $('#confirm-label').textContent = field || '';
+  input.required = Boolean(field);
+  input.value = value;
+  dialog.returnValue = '';
+  dialog.showModal();
+  if (field) input.select();
+  return new Promise(resolve => dialog.addEventListener('close', () => {
+    resolve(dialog.returnValue !== 'ok' ? null : field ? input.value.trim() || null : true);
+  }, {once: true}));
+}
+/* Enter в поле должен подтверждать, а не нажимать первую кнопку («Отмена»). */
+$('#confirm-input').addEventListener('keydown', event => {
+  if (event.key === 'Enter') { event.preventDefault(); $('#confirm-ok').click(); }
+});
+
+/* Вкладки */
+const tabs = [...document.querySelectorAll('.tab-button')];
+function openTab(name) {
+  for (const tab of tabs) {
+    const selected = tab.dataset.tab === name;
+    tab.setAttribute('aria-selected', String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    $(`#${tab.dataset.tab}-view`).hidden = !selected;
+  }
+  if (name === 'lastfm') loadLastfmConfig();
+  if (name === 'playlists') showPlaylists();
+  if (name === 'queue') refresh();
+}
+tabs.forEach((tab, index) => {
+  tab.onclick = () => openTab(tab.dataset.tab);
+  tab.onkeydown = event => {
+    const step = {ArrowRight: 1, ArrowLeft: -1}[event.key];
+    if (!step) return;
+    const next = tabs[(index + step + tabs.length) % tabs.length];
+    next.focus();
+    next.click();
+  };
+});
+
+/* Очередь */
+let group = '', search = '', shown = PAGE, refreshId = 0;
+let paused = false;
+const tracks = new Map();
+$('#stats').innerHTML = GROUPS.map(([key, label]) => `<button class="stat" data-group="${key}" aria-pressed="${key === ''}"><span>${label}</span><strong>0</strong></button>`).join('');
+
+function setConnection(text, className) {
+  const element = $('#connection');
+  if (element.textContent !== text) element.textContent = text;
+  element.className = `connection ${className}`;
+}
+function rowParts(track) {
+  const parts = [];
+  if (track.filename) {
+    const name = track.local_path ? baseName(track.local_path) : baseName(track.filename);
+    parts.push(`<div class="row-file"><span>${esc(name)}</span> <span>${esc([fileInfo(name, track.bitrate, track.filesize), track.username && `от ${track.username}`].filter(Boolean).join(' · '))}</span></div>`);
+  }
+  if (track.status === 'downloading' && track.download_percent != null)
+    parts.push(`<progress max="100" value="${Number(track.download_percent)}" aria-label="Скачано ${Math.round(track.download_percent)}%"></progress>`);
+  const buttons = [];
+  const add = (action, label, className = '') => buttons.push(`<button data-action="${action}" class="${className}">${label}</button>`);
+  if (track.status === 'found') add('download', 'Скачать');
+  if (track.status === 'download_error' && track.filename) add('download', 'Скачать ещё раз');
+  if (track.status === 'downloaded' && !track.local_path) add('move', 'Повторить перенос');
+  if (SWITCHABLE.includes(track.status) && track.candidate_count) add('files', `Выбрать файл (${track.candidate_count})`);
+  if (RETRYABLE.includes(track.status)) { add('retry', 'Искать снова'); add('edit', 'Изменить запрос'); }
+  add('remove', 'Удалить', 'remove');
+  parts.push(`<div class="row-actions">${buttons.join('')}</div>`);
+  return parts.join('');
+}
+function rowDetails(track) {
+  const lines = [track.error || track.result];
+  if (track.local_path) lines.push(`Папка: ${track.local_path}`);
+  else if (track.filename) lines.push(`Путь у пира: ${track.filename}`);
+  if (track.search_seconds_total) lines.push(`Поиск занял ${formatSeconds(track.search_seconds_total)}${track.first_pass_seconds ? `, первый проход ${formatSeconds(track.first_pass_seconds)}` : ''}`);
+  return lines.filter(Boolean).map(line => `<p>${esc(line)}</p>`).join('');
+}
+/* Меняем только изменившиеся строки, чтобы не сбрасывать выделение, фокус и раскрытые подробности. */
+function renderTracks(rows) {
+  const list = $('#track-list');
+  if (!rows.length) {
+    tracks.clear();
+    const message = search || group ? 'Ничего не найдено' : 'Здесь появятся добавленные треки';
+    if (list.textContent !== message) list.innerHTML = `<div class="empty">${message}</div>`;
+    return;
+  }
+  if (!tracks.size) list.replaceChildren();
+  const present = new Set(rows.map(row => row.id));
+  for (const [id, entry] of tracks) if (!present.has(id)) { entry.element.remove(); tracks.delete(id); }
+  rows.forEach((track, index) => {
+    let entry = tracks.get(track.id);
+    if (!entry) {
+      const element = document.createElement('div');
+      element.className = 'row';
+      element.dataset.id = track.id;
+      element.innerHTML = '<div class="row-title"></div><span class="badge"></span><div class="row-body" style="display:contents"></div><details><summary>Подробности</summary><div></div></details>';
+      entry = {element, body: '', details: ''};
+      tracks.set(track.id, entry);
+    }
+    entry.track = track;
+    const [title, badge, body, details] = entry.element.children;
+    if (title.textContent !== track.title) title.textContent = track.title;
+    const label = track.status === 'downloading' && track.download_percent != null
+      ? `Скачивается · ${Math.round(track.download_percent)}%` : LABELS[track.status] || track.status;
+    if (badge.textContent !== label) badge.textContent = label;
+    badge.className = `badge ${BADGES[track.status] || ''}`;
+    const nextBody = rowParts(track), nextDetails = rowDetails(track);
+    if (entry.body !== nextBody) body.innerHTML = entry.body = nextBody;
+    if (entry.details !== nextDetails) details.lastElementChild.innerHTML = entry.details = nextDetails;
+    details.hidden = !nextDetails;
+    if (list.children[index] !== entry.element) list.insertBefore(entry.element, list.children[index] || null);
+  });
+}
+function renderSummary(summary) {
+  paused = summary.paused;
+  for (const button of document.querySelectorAll('.stat')) {
+    const key = button.dataset.group;
+    button.lastElementChild.textContent = key ? summary.groups[key] : summary.total;
+    button.setAttribute('aria-pressed', String(key === group));
+  }
+  $('#control-button').textContent = paused ? 'Возобновить поиск' : 'Остановить поиск';
+  $('#queue-times').textContent = [paused && 'Поиск остановлен', summary.search_seconds && `Время поиска: ${formatSeconds(summary.search_seconds)}, первый проход ${formatSeconds(summary.first_pass_seconds)}`].filter(Boolean).join(' · ');
+  const {found, not_found: missed, failed} = summary.groups;
+  const button = (id, count, text) => { $(id).hidden = !count; $(id).textContent = `${text} · ${count}`; };
+  button('#start-staged-button', summary.staged, 'Запустить отложенные');
+  button('#download-found-button', found, 'Скачать найденное');
+  button('#retry-failed-button', missed + failed, 'Повторить неудачные');
+  setConnection(summary.slskd_error || (paused ? 'Поиск на паузе' : 'Подключено'), summary.slskd_error ? 'bad' : paused ? '' : 'ok');
+}
+async function refresh() {
+  const id = ++refreshId;
+  try {
+    const query = new URLSearchParams({limit: shown, group, q: search});
+    const [summary, list] = await Promise.all([api('/api/tracks/summary'), $('#queue-view').hidden ? null : request(`/api/tracks?${query}`)]);
+    if (id !== refreshId) return;
+    renderSummary(summary);
+    if (list) {
+      renderTracks(list.data);
+      const rest = Number(list.response.headers.get('X-Total-Count')) - list.data.length;
+      $('#more-button').hidden = rest <= 0 || shown >= 1000;
+      $('#more-button').textContent = `Показать ещё · осталось ${rest}`;
+    }
+  } catch (error) {
+    if (id === refreshId) setConnection(error.message, 'bad');
+  }
+}
+function filterChanged() { shown = PAGE; refresh(); }
+$('#stats').onclick = event => {
+  const button = event.target.closest('.stat');
+  if (button) { group = button.dataset.group; filterChanged(); }
+};
+let searchTimer;
+$('#track-search').oninput = event => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => { search = event.target.value.trim(); filterChanged(); }, 250);
+};
+$('#more-button').onclick = () => { shown = Math.min(1000, shown + PAGE); refresh(); };
+
+const input = $('#track-input');
+input.oninput = () => { $('#line-count').textContent = tracksWord(input.value.split('\n').filter(line => line.trim()).length); };
+const addTracks = download => event => act(event.currentTarget, async () => {
+  const result = await api('/api/tracks', {method: 'POST', body: {tracks: input.value, download}});
+  input.value = '';
+  input.oninput();
+  toast(`Добавлено: ${tracksWord(result.added)}${result.resumed ? ' · поиск возобновлён' : ''}`);
+  refresh();
+});
+$('#add-button').onclick = addTracks(true);
+$('#search-only-button').onclick = addTracks(false);
+
+const pausedNote = () => paused ? ' · поиск на паузе, возобновите его' : '';
+const queueAction = (id, path, message, method = 'POST') => {
+  $(id).onclick = event => act(event.currentTarget, async () => { toast(message(await api(path, {method}))); refresh(); });
+};
+queueAction('#download-found-button', '/api/tracks/download-found', result => `Передано на скачивание: ${result.queued}`);
+queueAction('#start-staged-button', '/api/tracks/start-staged', result => `Запущено: ${tracksWord(result.started)}`);
+queueAction('#retry-failed-button', '/api/tracks/retry-failed', result => `Повторный поиск: ${tracksWord(result.retried)}${pausedNote()}`);
+$('#clear-button').onclick = event => {
+  const button = event.currentTarget;
+  act(button, async () => {
+    if (!await ask({title: 'Очистить завершённые?', text: 'Из списка исчезнут скачанные, найденные, ненайденные и ошибочные записи. Скачанные файлы останутся.', ok: 'Очистить'})) return;
+    await api('/api/tracks', {method: 'DELETE'});
+    toast('Завершённые записи очищены');
+    refresh();
+  });
+};
+$('#stop-clear-button').onclick = event => {
+  const button = event.currentTarget;
+  act(button, async () => {
+    if (!await ask({title: 'Остановить и очистить всё?', text: 'Поиски и загрузки в slskd будут отменены, вся очередь удалена. Уже скачанные файлы останутся.', ok: 'Очистить всё', danger: true})) return;
+    await api('/api/tracks/stop-clear', {method: 'POST'});
+    toast('Очередь очищена, поиск остановлен');
+    refresh();
+  });
+};
+$('#control-button').onclick = event => act(event.currentTarget, async () => {
+  const result = await api('/api/control', {method: 'POST', body: {action: paused ? 'resume' : 'stop'}});
+  toast(result.paused ? 'Поиск остановлен' : 'Поиск возобновлён');
+  refresh();
+});
+
+const trackActions = {
+  async download(track) { await api(`/api/tracks/${track.id}/download`, {method: 'POST', body: {}}); toast('Передано в slskd'); },
+  async move(track) { await api(`/api/tracks/${track.id}/move`, {method: 'POST'}); toast('Перенос будет повторён'); },
+  async retry(track) { await api(`/api/tracks/${track.id}/retry`, {method: 'POST', body: {}}); toast(`Трек снова в очереди${pausedNote()}`); },
+  async edit(track) {
+    const query = await ask({title: 'Изменить запрос', ok: 'Искать', field: 'Исполнитель — Название', value: track.title});
+    if (!query) return;
+    await api(`/api/tracks/${track.id}/retry`, {method: 'POST', body: {query}});
+    toast(`Трек снова в очереди${pausedNote()}`);
+  },
+  async files(track) { await showFiles(track); },
+  async remove(track) {
+    const busy = ['downloading', 'download_queued'].includes(track.status);
+    if (busy && !await ask({title: 'Удалить трек?', text: 'Его загрузка в slskd будет отменена.', ok: 'Удалить', danger: true})) return;
+    await api(`/api/tracks/${track.id}`, {method: 'DELETE'});
+    toast('Удалено из очереди');
+  },
+};
+$('#track-list').onclick = event => {
+  const button = event.target.closest('[data-action]');
+  const entry = button && tracks.get(button.closest('.row').dataset.id);
+  if (entry) act(button, async () => { await trackActions[button.dataset.action](entry.track); refresh(); });
+};
+
+/* Выбор другого файла */
+async function showFiles(track) {
+  const {items, username, filename} = await api(`/api/tracks/${track.id}/candidates`);
+  $('#files-title').textContent = track.title;
+  const list = $('#files-list');
+  list.innerHTML = items.map((item, index) => {
+    const current = item.username === username && item.filename === filename;
+    const folder = item.filename.split(/[\\/]/).slice(-3, -1).join(' / ');
+    const peer = `от ${item.username} · ${item.free_slot ? 'есть свободный слот' : `очередь: ${item.queue}`}`;
+    return `<div class="row"><div><div class="row-title">${esc(baseName(item.filename))}</div><div class="row-file">${esc(folder)}</div>
+      <div class="row-file">${esc([`совпадение ${Math.round(item.score * 100)}%`, fileInfo(item.filename, item.bitrate, item.size, item.length)].join(' · '))}<br>${esc(peer)}</div></div>
+      ${current ? '<span class="badge">Выбран</span>' : `<button class="secondary" data-index="${index}">Скачать</button>`}</div>`;
+  }).join('');
+  list.onclick = event => {
+    const button = event.target.closest('[data-index]');
+    if (button) act(button, async () => {
+      const item = items[button.dataset.index];
+      await api(`/api/tracks/${track.id}/download`, {method: 'POST', body: {username: item.username, filename: item.filename}});
+      $('#files-dialog').close();
+      toast('Выбранный файл передан в slskd');
+      refresh();
+    });
+  };
+  $('#files-dialog').showModal();
+}
+$('#files-close').onclick = () => $('#files-dialog').close();
+
+/* Настройки */
+const settingsPanel = $('#settings-panel'), settingsForm = $('#settings-form');
+const CHECKBOXES = ['retry_enabled', 'burst_searches'];
+function toggleSettings(open) {
+  settingsPanel.hidden = !open;
+  $('#settings-open').setAttribute('aria-expanded', String(open));
+}
+$('#settings-open').onclick = event => {
+  if (!settingsPanel.hidden) return toggleSettings(false);
+  act(event.currentTarget, async () => {
+    const values = await api('/api/settings');
+    for (const field of settingsForm.elements) {
+      if (CHECKBOXES.includes(field.name)) field.checked = values[field.name];
+      else if (field.name in values) field.value = values[field.name];
+    }
+    settingsForm.elements.api_key.value = '';
+    settingsForm.elements.api_key.placeholder = values.api_key_set ? 'Сохранён · введите новый для замены' : 'Не задан';
+    toggleSettings(true);
+    settingsForm.elements.slskd_url.focus();
+  });
+};
+$('#settings-close').onclick = () => { toggleSettings(false); $('#settings-open').focus(); };
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !settingsPanel.hidden && !document.querySelector('dialog[open]')) $('#settings-close').click();
+});
+settingsForm.onsubmit = event => {
+  event.preventDefault();
+  act(settingsForm.querySelector('.full'), async () => {
+    const body = Object.fromEntries(new FormData(settingsForm));
+    for (const name of CHECKBOXES) body[name] = settingsForm.elements[name].checked;
+    await api('/api/settings', {method: 'PUT', body});
+    toggleSettings(false);
+    toast('Настройки сохранены');
+  });
+};
+
+/* Плейлисты */
+let openedPlaylist = null, playlistHtml = '';
+async function showPlaylists() {
+  openedPlaylist = null;
+  $('#playlist-detail').hidden = true;
+  $('#playlist-list').hidden = false;
+  try {
+    const {playlists} = await api('/api/playlists');
+    $('#playlist-list').innerHTML = playlists.map(item => `<div class="row" data-playlist="${esc(item.id)}"><button class="playlist-link">${esc(item.name)}</button>
+      <span class="badge">${item.downloaded_count} скачано · ${item.recommendation_count} в списке</span></div>`).join('')
+      || '<div class="empty">Плейлистов пока нет. Получите рекомендации и сохраните их плейлистом.</div>';
+  } catch (error) {
+    $('#playlist-list').innerHTML = `<div class="empty">${esc(error.message)}</div>`;
+  }
+}
+$('#playlist-list').onclick = event => {
+  const row = event.target.closest('.playlist-link')?.closest('[data-playlist]');
+  if (row) act(null, () => openPlaylist(row.dataset.playlist));
+};
+async function openPlaylist(id) {
+  openedPlaylist = id;
+  const playlist = await api(`/api/playlists/${encodeURIComponent(id)}`);
+  if (openedPlaylist !== id) return;
+  const missing = playlist.items.filter(item => ['recommended', 'not_found', 'error', 'download_error'].includes(item.state)).length;
+  const row = (name, info, state) => `<div class="row"><div><div class="row-title">${esc(name)}</div>${info ? `<div class="row-file">${esc(info)}</div>` : ''}</div><span class="badge ${BADGES[state] || ''}">${esc(LABELS[state] || state)}</span></div>`;
+  /* Треки прошлых версий плейлиста остаются в M3U, хотя в текущем списке рекомендаций их уже нет. */
+  const listed = new Set(playlist.items.map(item => item.downloaded_path));
+  const earlier = playlist.downloaded_items.filter(item => !listed.has(item.path));
+  const html = `<div class="section-head playlist-head"><div><button class="text-button" data-playlist-action="back">← Все плейлисты</button><h2>${esc(playlist.name)}</h2>
+    <p>Скачано: ${playlist.downloaded_items.length} · в списке: ${playlist.items.length}</p></div><div class="queue-actions">
+    ${missing ? `<button class="primary" data-playlist-action="queue">Скачать недостающие · ${missing}</button>` : ''}
+    <a class="secondary" href="/api/playlists/${encodeURIComponent(id)}/download">Файл M3U</a>
+    <button class="danger" data-playlist-action="delete">Удалить</button></div></div>
+    <div class="card">${playlist.items.map(item => row([item.artist, item.title].filter(Boolean).join(' — '), item.source, item.state)).join('')}
+    ${earlier.map(item => row(item.title, 'Скачано раньше', 'available')).join('')}${playlist.items.length + earlier.length ? '' : '<div class="empty">Плейлист пуст</div>'}</div>`;
+  if (html !== playlistHtml || $('#playlist-detail').hidden) $('#playlist-detail').innerHTML = playlistHtml = html;
+  $('#playlist-detail').dataset.name = playlist.name;
+  $('#playlist-list').hidden = true;
+  $('#playlist-detail').hidden = false;
+}
+$('#playlist-detail').onclick = event => {
+  const button = event.target.closest('[data-playlist-action]'), id = openedPlaylist;
+  if (!button) return;
+  act(button, async () => {
+    const path = `/api/playlists/${encodeURIComponent(id)}`;
+    if (button.dataset.playlistAction === 'back') return showPlaylists();
+    if (button.dataset.playlistAction === 'queue') {
+      const result = await api(`${path}/queue`, {method: 'POST'});
+      toast(`Отправлено на поиск: ${tracksWord(result.added + result.retried)}`);
+      return openPlaylist(id);
+    }
+    if (!await ask({title: 'Удалить плейлист?', text: `«${$('#playlist-detail').dataset.name}» и его M3U будут удалены. Скачанные аудиофайлы останутся в папке.`, ok: 'Удалить', danger: true})) return;
+    await api(path, {method: 'DELETE'});
+    toast('Плейлист удалён');
+    showPlaylists();
+  });
+};
+
+/* Last.fm */
+const lastfmForm = $('#lastfm-form');
+let lastfmLoaded = false;
+async function loadLastfmConfig() {
+  try {
+    const config = await api('/api/lastfm/config');
+    $('#lastfm-connection').textContent = config.connected ? `Last.fm: ${config.username}` : 'Last.fm не подключён · настроить доступ';
+    if (!lastfmLoaded || config.connected) $('#lastfm-config').open = !config.connected;
+    lastfmLoaded = true;
+    lastfmForm.reset();
+    lastfmForm.elements.api_key.placeholder = config.api_key_set ? 'Сохранён · введите новый для замены' : '';
+    lastfmForm.elements.shared_secret.placeholder = config.secret_set ? 'Сохранён · введите новый для замены' : '';
+    lastfmForm.elements.username.value = config.username || '';
+    $('#lastfm-finish').hidden = !config.auth_pending;
+    $('#lastfm-connect').hidden = config.connected;
+    $('#lastfm-disconnect').hidden = !config.connected;
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+lastfmForm.onsubmit = event => {
+  event.preventDefault();
+  act(lastfmForm.querySelector('[type=submit]'), async () => {
+    await api('/api/lastfm/config', {method: 'PUT', body: Object.fromEntries(new FormData(lastfmForm))});
+    toast('Доступ Last.fm сохранён');
+    await loadLastfmConfig();
+  });
+};
+$('#lastfm-connect').onclick = event => {
+  /* Окно открывается сразу, иначе браузер посчитает его всплывающей рекламой. */
+  const popup = window.open('about:blank', 'lastfm-auth');
+  act(event.currentTarget, async () => {
+    try {
+      const {url} = await api('/api/lastfm/auth/start', {method: 'POST'});
+      if (popup) popup.location = url; else location.href = url;
+      $('#lastfm-finish').hidden = false;
+      toast('Разрешите доступ на странице Last.fm и вернитесь сюда');
+    } catch (error) {
+      popup?.close();
+      throw error;
+    }
+  });
+};
+$('#lastfm-finish').onclick = event => act(event.currentTarget, async () => {
+  const result = await api('/api/lastfm/auth/complete', {method: 'POST'});
+  toast(`Last.fm подключён: ${result.username}`);
+  await loadLastfmConfig();
+});
+$('#lastfm-disconnect').onclick = event => act(event.currentTarget, async () => {
+  if (!await ask({title: 'Отключить аккаунт Last.fm?', text: 'Ключ и секрет сохранятся, подключить аккаунт можно снова.', ok: 'Отключить'})) return;
+  await api('/api/lastfm/session', {method: 'DELETE'});
+  toast('Last.fm отключён');
+  await loadLastfmConfig();
+});
+
+/* Рекомендации */
+let recommendations = [], recommendationRequest = {};
+const mode = $('#lastfm-mode');
+function updateRecommendationFields() {
+  $('#period-field').hidden = !['top_tracks', 'top_artists'].includes(mode.value);
+  $('#genre-field').hidden = !mode.value.startsWith('genre_');
+  $('#artist-field').hidden = !mode.value.startsWith('similar_');
+  $('#track-field').hidden = mode.value !== 'similar_track';
+}
+mode.onchange = updateRecommendationFields;
+function recommendationMessage(text) {
+  $('#recommendation-block').hidden = Boolean(text);
+  $('#recommendation-message').hidden = !text;
+  $('#recommendation-message').textContent = text;
+}
+$('#recommendation-form').onsubmit = event => {
+  event.preventDefault();
+  const similarTrack = mode.value === 'similar_track', artist = $('#similar-artist').value.trim();
+  recommendationRequest = {
+    mode: mode.value, period: $('#lastfm-period').value, limit: $('#lastfm-limit').value,
+    query: mode.value.startsWith('genre_') ? $('#genre-query').value.trim() : similarTrack ? $('#similar-query').value.trim() : artist,
+    artist: similarTrack ? artist : '',
+  };
+  recommendationMessage('Обращаюсь к Last.fm…');
+  act($('#load-recommendations'), async () => {
+    try {
+      recommendations = (await api('/api/lastfm/recommendations', {method: 'POST', body: recommendationRequest})).items || [];
+    } catch (error) {
+      return recommendationMessage(error.message);
+    }
+    if (!recommendations.length) return recommendationMessage('Last.fm не вернул рекомендаций для этого запроса');
+    $('#recommendation-results').innerHTML = recommendations.map((item, index) => `<label class="recommendation-row"><input type="checkbox" data-index="${index}" checked>
+      <span>${esc([item.artist, item.title].filter(Boolean).join(' — '))}</span>
+      <span class="recommendation-source">${esc(item.source || 'Last.fm')}${item.match ? ` · ${Math.round(Number(item.match) * 100)}%` : ''}</span>
+      ${/^https?:/.test(item.url || '') ? `<a href="${esc(item.url)}" target="_blank" rel="noopener">Last.fm ↗</a>` : ''}</label>`).join('');
+    selectionChanged();
+    recommendationMessage('');
+  });
+};
+const recommendationBoxes = () => [...document.querySelectorAll('#recommendation-results input')];
+const selectedRecommendations = () => recommendationBoxes().filter(box => box.checked).map(box => recommendations[box.dataset.index]);
+function selectionChanged() {
+  const count = selectedRecommendations().length, all = $('#recommendation-all');
+  $('#recommendation-caption').textContent = `Выбрано ${count} из ${recommendations.length}`;
+  all.checked = count === recommendations.length;
+  all.indeterminate = count > 0 && !all.checked;
+  for (const id of ['#save-recommendations', '#stage-recommendations', '#queue-recommendations']) $(id).disabled = !count;
+}
+$('#recommendation-results').onchange = selectionChanged;
+$('#recommendation-all').onchange = event => {
+  recommendationBoxes().forEach(box => { box.checked = event.target.checked; });
+  selectionChanged();
+};
+const transfer = start => event => act(event.currentTarget, async () => {
+  const items = selectedRecommendations();
+  const result = await api('/api/tracks', {method: 'POST', body: {
+    tracks: items.map(item => [item.artist, item.title].filter(Boolean).join(' - ')).join('\n'),
+    recommendation_ids: items.map(item => item.id || null), download: true, start,
+  }});
+  toast(`${start ? 'Добавлено' : 'Отложено'}: ${tracksWord(result.added)}${result.skipped ? ` · уже есть: ${result.skipped}` : ''}`);
+  openTab('queue');
+});
+$('#queue-recommendations').onclick = transfer(true);
+$('#stage-recommendations').onclick = transfer(false);
+$('#save-recommendations').onclick = event => {
+  act(event.currentTarget, async () => {
+    const name = await ask({title: 'Сохранить плейлистом', ok: 'Сохранить', field: 'Название', value: mode.selectedOptions[0].textContent});
+    if (!name) return;
+    const result = await api('/api/playlists', {method: 'POST', body: {...recommendationRequest, name, items: selectedRecommendations()}});
+    toast(`Плейлист «${result.name}» сохранён`);
+    openTab('playlists');
+    await openPlaylist(result.playlist_id);
+  });
+};
+
+updateRecommendationFields();
+(async function poll() {
+  if (!document.hidden) {
+    await refresh();
+    if (openedPlaylist && !$('#playlists-view').hidden) await openPlaylist(openedPlaylist).catch(() => {});
+  }
+  setTimeout(poll, REFRESH_MS);
+})();
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });

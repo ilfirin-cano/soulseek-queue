@@ -1,31 +1,166 @@
 <!doctype html>
 <html lang="ru">
 <head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Треклист → slskd</title>
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-<div class="app-layout"><main class="shell">
-  <header class="top"><div class="brand"><span class="logo">♫</span><div><div class="eyebrow">SOULSEEK DOWNLOAD QUEUE</div><h1>Треклист <span>→</span> slskd</h1></div></div><div class="top-actions"><span class="version-label">v0.05</span><button class="icon-button" id="settings-open" title="Настройки">⚙</button></div></header>
-  <nav class="tabbar"><button class="tab-button active" data-tab="queue">Очередь</button><button class="tab-button" data-tab="lastfm">Рекомендации Last.fm</button></nav>
-  <div id="queue-view">
-    <section class="intro"><div><h2>Очередь музыки</h2><p class="muted">Вставьте треки построчно, чтобы найти их в slskd.</p></div></section>
-    <section class="composer card"><div class="section-head"><div><h3>Новый список</h3><p>Исполнитель — Название или готовый поисковый запрос</p></div><span class="count" id="line-count">0 треков</span></div><textarea id="track-input" placeholder="Например:&#10;Nujabes — Feather&#10;Massive Attack — Teardrop&#10;Bonobo — Kerala" spellcheck="false"></textarea><div class="composer-foot"><span class="hint">Каждая строка станет отдельным поиском</span><div class="composer-buttons"><button class="secondary" id="search-only-button">Только поиск</button><button class="primary" id="add-button">Искать и скачивать <span>↗</span></button></div></div></section>
-    <section class="queue-section"><div class="section-head queue-heading"><div><h3>Очередь</h3><p>Состояние поисков и загрузок в реальном времени</p></div><div class="queue-actions"><button class="secondary" id="start-staged-button" hidden>Запустить отложенные</button><button class="primary download-found" id="download-found-button" hidden>Скачать найденное</button><span class="live"><i></i> LIVE</span><button class="stop-button" id="control-button">Остановить поиск</button><button class="text-button" id="clear-button">Очистить завершённые</button><button class="stop-clear-button" id="stop-clear-button">Остановить и очистить всё</button></div></div>
-      <div class="stats"><div class="stat"><span>В очереди</span><strong id="stat-pending">0</strong></div><div class="stat"><span>Ищем</span><strong id="stat-active">0</strong></div><div class="stat"><span>Скачано</span><strong id="stat-done">0</strong></div><div class="stat"><span>Не найдено</span><strong id="stat-missed">0</strong></div><div class="stat"><span>Найдено · без скачивания</span><strong id="stat-found">0</strong></div><div class="stat"><span>1-й проход · всего</span><strong id="stat-first-pass">—</strong></div><div class="stat"><span>Поиск · всего</span><strong id="stat-total-time">—</strong></div></div>
-      <div class="table card"><div class="table-head"><span>ТРЕК</span><span>СТАТУС</span><span>РЕЗУЛЬТАТ</span></div><div id="track-list"><div class="empty"><span>♫</span><p>Здесь появятся добавленные треки</p></div></div></div>
+<div class="app-layout">
+<main class="shell">
+  <header class="top">
+    <div class="brand"><span class="logo" aria-hidden="true">♫</span><h1>Треклист <span>→</span> slskd</h1></div>
+    <div class="top-actions">
+      <span class="connection" id="connection" role="status">Подключение…</span>
+      <span class="version-label">v0.06</span>
+      <button class="icon-button" id="settings-open" aria-label="Настройки" aria-expanded="false" aria-controls="settings-panel" title="Настройки">⚙</button>
+    </div>
+  </header>
+
+  <nav class="tabbar" role="tablist" aria-label="Разделы">
+    <button class="tab-button" role="tab" id="tab-queue" data-tab="queue" aria-controls="queue-view" aria-selected="true">Очередь</button>
+    <button class="tab-button" role="tab" id="tab-playlists" data-tab="playlists" aria-controls="playlists-view" aria-selected="false" tabindex="-1">Плейлисты</button>
+    <button class="tab-button" role="tab" id="tab-lastfm" data-tab="lastfm" aria-controls="lastfm-view" aria-selected="false" tabindex="-1">Рекомендации</button>
+  </nav>
+
+  <section id="queue-view" role="tabpanel" aria-labelledby="tab-queue">
+    <section class="composer card">
+      <div class="section-head">
+        <div><h2><label for="track-input">Новый список</label></h2><p>Один трек на строку: «Исполнитель — Название» или поисковый запрос</p></div>
+        <span class="count" id="line-count">0 треков</span>
+      </div>
+      <textarea id="track-input" placeholder="Nujabes — Feather&#10;Massive Attack — Teardrop&#10;Bonobo — Kerala" spellcheck="false"></textarea>
+      <div class="composer-buttons">
+        <button class="secondary" id="search-only-button">Только найти</button>
+        <button class="primary" id="add-button">Искать и скачивать</button>
+      </div>
     </section>
-    <footer><span>Поиск и загрузка выполняются через ваш экземпляр slskd.</span><span class="footer-mark">♫ &nbsp; LOCAL MUSIC TOOL</span></footer>
-  </div>
-  <section id="lastfm-view" class="lastfm-view" hidden>
-    <div class="lastfm-header"><div><p class="eyebrow">MUSIC DISCOVERY</p><h2>Рекомендации</h2><p class="muted">На основе ваших прослушиваний Last.fm, похожих исполнителей и тегов.</p></div><div id="lastfm-connection" class="connection-state">Last.fm не подключён</div></div>
-    <section class="card lastfm-config"><form id="lastfm-form"><label>API key<input name="api_key" autocomplete="off" placeholder="API key Last.fm"></label><label>Shared Secret<input name="shared_secret" type="password" autocomplete="new-password" placeholder="Shared Secret Last.fm"></label><label>Имя пользователя Last.fm<input name="username" autocomplete="off" placeholder="Заполнится после подключения"></label><div class="lastfm-buttons"><button class="secondary" type="submit">Сохранить доступ</button><button class="primary" type="button" id="lastfm-connect">Подключить Last.fm</button><button class="secondary" type="button" id="lastfm-finish" hidden>Я разрешил доступ · завершить</button><button class="text-button" type="button" id="lastfm-disconnect">Отключить аккаунт</button></div></form><p class="form-note">Ключ и Shared Secret хранятся в локальной базе приложения. Secret используется только на сервере для подписи запросов.</p></section>
-    <section class="card recommendation-controls"><h3>Получить рекомендации</h3><div class="lastfm-query-grid"><label>Список<select id="lastfm-mode"><option value="top_tracks">Похожие на мои топ-треки</option><option value="recent_tracks">Похожие на недавние прослушивания</option><option value="loved_tracks">Похожие на любимые треки</option><option value="top_artists">Треки похожих исполнителей из моего чарта</option><option value="genre_tracks">Треки по жанру или тегу</option><option value="genre_artists">Исполнители по жанру или тегу</option><option value="similar_artist">Похожие на исполнителя</option><option value="similar_track">Похожие на трек</option></select></label><label id="period-field">Период чарта<select id="lastfm-period"><option value="overall">За всё время</option><option value="12month">12 месяцев</option><option value="6month">6 месяцев</option><option value="3month">3 месяца</option><option value="1month">Месяц</option><option value="7day">Неделя</option></select></label><label>Количество результатов<input id="lastfm-limit" type="number" min="1" max="50" value="25"></label><label id="genre-field" hidden>Жанр или тег<input id="genre-query" placeholder="Например: trip hop, jazz, shoegaze"></label><label id="artist-field" hidden>Исполнитель<input id="similar-artist" placeholder="Имя исполнителя"></label><label id="track-field" hidden>Трек<input id="similar-query" placeholder="Название трека"></label></div><button id="load-recommendations" class="primary">Показать рекомендации</button></section>
-    <div class="recommendation-result-head"><strong id="recommendation-caption">Выберите список рекомендаций</strong><div class="recommendation-actions"><button id="stage-recommendations" class="secondary" hidden>В очередь без поиска</button><button id="queue-recommendations" class="primary" hidden>Добавить и начать поиск</button></div></div><div id="recommendation-results" class="recommendation-results"><div class="empty"><span>♫</span><p>Настройте Last.fm и выберите список рекомендаций</p></div></div>
+
+    <section class="queue-section">
+      <div class="section-head queue-heading">
+        <div><h2>Очередь</h2><p id="queue-times"></p></div>
+        <div class="queue-actions">
+          <button class="primary" id="start-staged-button" hidden></button>
+          <button class="primary" id="download-found-button" hidden></button>
+          <button class="secondary" id="retry-failed-button" hidden></button>
+          <button class="secondary" id="control-button">Остановить поиск</button>
+          <button class="text-button" id="clear-button">Очистить завершённые</button>
+          <button class="danger" id="stop-clear-button">Очистить всё</button>
+        </div>
+      </div>
+      <div class="stats" id="stats" role="group" aria-label="Фильтр по состоянию"></div>
+      <input type="search" id="track-search" placeholder="Найти в очереди" aria-label="Найти в очереди">
+      <div class="table card">
+        <div id="track-list"></div>
+        <button class="more-button" id="more-button" hidden></button>
+      </div>
+    </section>
+  </section>
+
+  <section id="playlists-view" role="tabpanel" aria-labelledby="tab-playlists" hidden>
+    <div class="section-head view-head">
+      <div><h2>Плейлисты</h2><p>Списки рекомендаций. Скачанные треки попадают в папку плейлиста и его M3U.</p></div>
+    </div>
+    <div id="playlist-list" class="card"></div>
+    <div id="playlist-detail" hidden></div>
+  </section>
+
+  <section id="lastfm-view" role="tabpanel" aria-labelledby="tab-lastfm" hidden>
+    <div class="section-head view-head">
+      <div><h2>Рекомендации</h2><p>По вашим прослушиваниям Last.fm, похожим исполнителям и тегам</p></div>
+    </div>
+    <details class="card lastfm-config" id="lastfm-config">
+      <summary><span id="lastfm-connection">Last.fm</span></summary>
+      <form id="lastfm-form">
+        <label>API key<input name="api_key" autocomplete="off"></label>
+        <label>Shared Secret<input name="shared_secret" type="password" autocomplete="new-password"></label>
+        <label>Имя пользователя Last.fm<input name="username" autocomplete="off" placeholder="Заполнится после подключения"></label>
+        <div class="lastfm-buttons">
+          <button class="secondary" type="submit">Сохранить доступ</button>
+          <button class="primary" type="button" id="lastfm-connect">Подключить Last.fm</button>
+          <button class="primary" type="button" id="lastfm-finish" hidden>Я разрешил доступ · завершить</button>
+          <button class="text-button" type="button" id="lastfm-disconnect" hidden>Отключить аккаунт</button>
+        </div>
+      </form>
+      <p class="form-note">Ключ и секрет берутся на странице <a href="https://www.last.fm/api/account" target="_blank" rel="noopener">API-аккаунта Last.fm</a> и хранятся в базе приложения.</p>
+    </details>
+    <form class="card recommendation-controls" id="recommendation-form">
+      <div class="lastfm-query-grid">
+        <label>Список<select id="lastfm-mode">
+          <option value="top_tracks">Похожие на мои топ-треки</option>
+          <option value="recent_tracks">Похожие на недавние прослушивания</option>
+          <option value="loved_tracks">Похожие на любимые треки</option>
+          <option value="top_artists">Треки похожих исполнителей из моего чарта</option>
+          <option value="genre_tracks">Треки по жанру или тегу</option>
+          <option value="genre_artists">Исполнители по жанру или тегу</option>
+          <option value="similar_artist">Похожие на исполнителя</option>
+          <option value="similar_track">Похожие на трек</option>
+        </select></label>
+        <label id="period-field">Период чарта<select id="lastfm-period">
+          <option value="overall">За всё время</option><option value="12month">12 месяцев</option><option value="6month">6 месяцев</option>
+          <option value="3month">3 месяца</option><option value="1month">Месяц</option><option value="7day">Неделя</option>
+        </select></label>
+        <label id="genre-field" hidden>Жанр или тег<input id="genre-query" placeholder="trip hop, jazz, shoegaze"></label>
+        <label id="artist-field" hidden>Исполнитель<input id="similar-artist"></label>
+        <label id="track-field" hidden>Трек<input id="similar-query"></label>
+        <label>Количество<input id="lastfm-limit" type="number" min="1" max="50" value="25"></label>
+      </div>
+      <button id="load-recommendations" class="primary">Показать рекомендации</button>
+    </form>
+    <div id="recommendation-block" hidden>
+      <div class="section-head recommendation-head">
+        <label class="check-all"><input type="checkbox" id="recommendation-all" checked><strong id="recommendation-caption"></strong></label>
+        <div class="queue-actions">
+          <button id="save-recommendations" class="secondary">Сохранить плейлистом</button>
+          <button id="stage-recommendations" class="secondary">Отложить в очередь</button>
+          <button id="queue-recommendations" class="primary">Искать и скачивать</button>
+        </div>
+      </div>
+      <div id="recommendation-results" class="card"></div>
+    </div>
+    <div id="recommendation-message" class="empty" role="status">Выберите список и нажмите «Показать рекомендации»</div>
   </section>
 </main>
-<aside class="settings-panel" id="settings-panel" aria-hidden="true" aria-label="Настройки поиска"><form id="settings-form"><div class="settings-panel-header"><div><p class="eyebrow">КОНФИГУРАЦИЯ</p><h2>Настройки поиска</h2></div><button type="button" class="icon-button" id="settings-close" title="Свернуть настройки">×</button></div><label>Адрес slskd<input name="slskd_url" placeholder="http://slskd:5030" required></label><label>API ключ<input name="api_key" type="password" placeholder="Оставьте пустым, чтобы не менять"></label><div class="form-grid"><label>Длительность первого поиска, сек<input name="search_seconds" type="number" min="2" max="600"></label><label>Одновременных поисков<input name="concurrency" type="number" min="1" max="32"></label></div><label>Минимальное совпадение, %<input name="match_threshold" type="number" min="10" max="90" step="5"><small class="field-hint">Меньше — шире отбор, но выше риск неточного файла.</small></label><div class="toggle-row"><div><strong>Ускорить первые поиски</strong><small>Первые пять поисков запускаются одновременно, если обычный лимит не выше 5.</small></div><input name="burst_searches" type="checkbox"></div><div class="toggle-row"><div><strong>Повторный поиск</strong><small>Шире ищет треки без результата</small></div><input name="retry_enabled" type="checkbox"></div><label>Длительность повторного поиска, сек<input name="retry_seconds" type="number" min="5" max="1800"></label><label>Минимальное совпадение при повторе, %<input name="retry_match_threshold" type="number" min="10" max="90" step="5"><small class="field-hint">Порог только для второго прохода. Установите ниже первого.</small></label><label>Сколько ждать начала передачи, сек<input name="download_stall_seconds" type="number" min="1" max="3600"><small class="field-hint">Если за это время передача не начнётся, приложение попробует другого пира.</small></label><label>Повторов скачивания с другим источником<input name="download_max_retries" type="number" min="1" max="5"></label><p class="form-note">Ключ хранится локально в базе приложения.</p><button class="primary full">Сохранить настройки</button></form></aside></div>
-<div id="toast" role="status"></div><script src="/static/app.js"></script>
-</body></html>
 
+<aside class="settings-panel" id="settings-panel" aria-label="Настройки поиска" hidden>
+  <form id="settings-form">
+    <div class="section-head"><h2>Настройки</h2><button type="button" class="icon-button" id="settings-close" aria-label="Закрыть настройки">×</button></div>
+    <h3>Подключение</h3>
+    <label>Адрес slskd<input name="slskd_url" placeholder="http://slskd:5030" required></label>
+    <label>API-ключ<input name="api_key" type="password" autocomplete="new-password"></label>
+    <h3>Первый поиск</h3>
+    <div class="form-grid">
+      <label>Длительность, сек<input name="search_seconds" type="number" min="2" max="600" required></label>
+      <label>Одновременно<input name="concurrency" type="number" min="1" max="32" required></label>
+    </div>
+    <label>Минимальное совпадение, %<input name="match_threshold" type="number" min="10" max="90" required><small>Меньше — шире отбор, но выше риск неточного файла.</small></label>
+    <label class="toggle-row"><span>Ускорить начало<small>Первые пять поисков запускаются вместе, если обычный лимит не выше 5.</small></span><input name="burst_searches" type="checkbox"></label>
+    <h3>Повторный поиск</h3>
+    <label class="toggle-row"><span>Искать ненайденное ещё раз<small>После первого прохода всего списка.</small></span><input name="retry_enabled" type="checkbox"></label>
+    <div class="form-grid">
+      <label>Длительность, сек<input name="retry_seconds" type="number" min="5" max="1800" required></label>
+      <label>Совпадение, %<input name="retry_match_threshold" type="number" min="10" max="90" required></label>
+    </div>
+    <h3>Скачивание</h3>
+    <label>Сколько ждать очереди у пира, сек<input name="download_stall_seconds" type="number" min="1" max="86400" required><small>Затем приложение ищет другой источник. Очереди в Soulseek обычно длятся минуты.</small></label>
+    <label>Сколько раз менять источник<input name="download_max_retries" type="number" min="1" max="5" required></label>
+    <button class="primary full">Сохранить настройки</button>
+  </form>
+</aside>
+</div>
+
+<dialog id="confirm-dialog" aria-labelledby="confirm-title">
+  <form method="dialog"><h2 id="confirm-title"></h2><p id="confirm-text"></p>
+    <label id="confirm-field" hidden><span id="confirm-label"></span><input id="confirm-input" autocomplete="off"></label>
+    <div class="dialog-buttons"><button class="secondary" value="cancel" type="submit" formnovalidate>Отмена</button><button id="confirm-ok" value="ok" type="submit"></button></div>
+  </form>
+</dialog>
+<dialog id="files-dialog" class="wide" aria-labelledby="files-title">
+  <div class="section-head"><h2 id="files-title">Другие файлы</h2><button class="icon-button" id="files-close" aria-label="Закрыть">×</button></div>
+  <div id="files-list"></div>
+</dialog>
+<div id="toast" role="status"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -3,3 +3,12 @@
 !.env.example
 compose.override.yaml
 compose.local.yaml
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+android-player/.gradle/
+android-player/**/build/
+android-player/local.properties
+*.jks
+*.keystore
