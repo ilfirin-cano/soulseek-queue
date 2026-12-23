@@ -390,3 +390,26 @@ def test_navidrome_connection(client, monkeypatch):
     assert client.patch("/api/navidrome", json={"enabled": "да"}).status_code == 400
     client.delete("/api/navidrome")
     assert client.get("/api/navidrome").get_json()["connected"] is False
+
+
+def test_forget_offers_everything_again(client, answers, add_track):
+    add_track(title="Louna - Мама")
+    answers["yandex"] = [song("Louna", "Мама"), *[song(f"Группа {n}", "Песня") for n in range(7)]]
+    names = lambda limit=7: {item["artist"] for item in ask(client, limit=limit).get_json()["items"]}  # noqa: E731
+    assert "Louna" not in names()
+    assert client.post("/api/wave/forget").get_json() == {"shown": 7, "owned": 1}
+    assert "Louna" in names(8)
+    assert len(client.get("/api/tracks").get_json()) == 1  # Очередь не тронута.
+    client.post("/api/wave/forget")
+    add_track("new", title="Группа 1 - Песня", created=time.time() + 1)
+    assert "Группа 1" not in names(8)  # Добавленное после снова пропускается.
+
+
+def test_file_finished_after_forget_stays_forgotten(client, add_track):
+    add_track(title="Louna - Мама", created=1)
+    client.post("/api/wave/forget")
+    with connect() as db:
+        db.execute("INSERT INTO recommendation_playlists VALUES('p','П','c',1)")
+        db.execute("INSERT INTO playlist_entries(playlist_id,position,path,title,track_id,created) VALUES('p',1,'a','Louna - Мама','t',?)",
+                   (time.time() + 9,))
+    assert wave.excluded_keys([])[0] == set()

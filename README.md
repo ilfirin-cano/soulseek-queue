@@ -78,6 +78,7 @@ POST-запросы создания поиска и постановки ска
 
 - `POST /api/wave/recommendations` — подобрать список: `limit` (1–50), `level` (`known`, `mixed`, `rare`), `source` (`auto`, `yandex`, `deezer`, `listenbrainz`, `youtube`).
 - `GET` и `PUT /api/wave/config` — список исполнителей в поле `artists` и число песен из истории `history_seeds` (0–10).
+- `POST /api/wave/forget` — кнопка «Забыть показанное и имеющееся»: такие треки снова могут попасть в подбор. Очередь, плейлисты и файлы не меняются.
 - `GET /api/wave/progress/{job}` — ход подбора; `job` — произвольная строка, переданная в `POST /api/wave/recommendations`.
 - `GET`, `PUT` и `DELETE /api/navidrome` — подключение к Navidrome: `url`, `username`, `password`. Сохраняется после успешной проверки. `PATCH` с полем `enabled` временно выключает подключение, не удаляя его.
 - `POST /api/wave/history` — загрузить историю, текст файла в поле `text`; `DELETE` удаляет её.

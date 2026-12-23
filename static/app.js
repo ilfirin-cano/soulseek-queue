@@ -584,6 +584,10 @@ $('#wave-form').onsubmit = event => {
     waveMessage('');
   });
 };
+$('#wave-forget').onclick = event => act(event.currentTarget, async () => {
+  const {shown, owned} = await api('/api/wave/forget', {method: 'POST'});
+  toast(`Забыто: показанных ${shown}, имеющихся ${owned}. Файлы и очередь на месте`);
+});
 const waveBoxes = () => [...document.querySelectorAll('#wave-results input')];
 const selectedWave = () => waveBoxes().filter(box => box.checked).map(box => wave[box.dataset.index]);
 function waveSelectionChanged() {
@@ -600,7 +604,7 @@ $('#wave-all').onchange = event => {
 };
 const sendWave = download => event => act(event.currentTarget, async () => {
   const {queue} = await api('/api/playlists', {method: 'POST', body: {...wavePlaylist, items: selectedWave(), queue: true, download}});
-  toast(`${download ? 'Ищу и скачиваю' : 'Ищу без скачивания'}: ${tracksWord(queue.added)}`);
+  toast(`${download ? 'Ищу и скачиваю' : 'Ищу без скачивания'}: ${tracksWord(queue.added)}${queue.skipped ? `, уже были: ${queue.skipped}` : ''}`);
   openTab('playlists');
   await openPlaylist(wavePlaylist.playlist_id);
 });

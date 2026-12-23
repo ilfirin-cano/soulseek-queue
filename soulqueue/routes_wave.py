@@ -53,6 +53,12 @@ def delete_history():
     return jsonify(ok=True)
 
 
+@bp.post("/api/wave/forget")
+def forget():
+    """Забыть показанное и уже имеющееся, чтобы «Волна» могла предложить это снова."""
+    return jsonify(wave.forget())
+
+
 @bp.post("/api/wave/recommendations")
 def recommendations():
     """Только подобрать список: поиск в Soulseek и скачивание запускаются отдельно."""

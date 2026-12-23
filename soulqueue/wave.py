@@ -383,9 +383,12 @@ def rank(results, level):
 
 def excluded_keys(history):
     """Уже слушали, скачали или поставили в очередь."""
-    keys = {track_key(row[0], row[1]) for row in history}
+    keys, forgotten = {track_key(row[0], row[1]) for row in history}, float(settings()["wave_forgotten_at"])
     with connect() as db:
-        titles = [row[0] for row in db.execute("SELECT title FROM tracks UNION SELECT title FROM playlist_entries")]
+        # У записи плейлиста важно, когда добавлен сам трек, а не когда докачался файл.
+        titles = [row[0] for row in db.execute("""SELECT title FROM tracks WHERE created>:at UNION
+            SELECT e.title FROM playlist_entries e LEFT JOIN tracks t ON t.id=e.track_id
+            WHERE COALESCE(t.created,e.created)>:at""", {"at": forgotten})]
         shown = {row["key"]: row["shown"] for row in db.execute("SELECT key,shown FROM wave_shown WHERE shown>?",
                                                               (time.time() - SHOWN_DAYS * 86400,))}
     for title in titles:
@@ -393,6 +396,15 @@ def excluded_keys(history):
         if len(parts) == 2:
             keys.add(track_key(*parts))
     return keys, shown
+
+
+def forget():
+    """Снова разрешить показанное и уже имеющееся. Очередь, плейлисты и файлы не меняются."""
+    owned, shown = excluded_keys([])
+    with connect() as db:
+        db.execute("DELETE FROM wave_shown")
+    save_settings({"wave_forgotten_at": time.time()})
+    return {"shown": len(shown), "owned": len(owned)}
 
 
 def select(merged, shown, limit):
