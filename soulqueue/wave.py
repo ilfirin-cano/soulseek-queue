@@ -391,9 +391,9 @@ def rank(results, level):
     for seed, source, items in results:
         for index, item in enumerate(items):
             score = 1 / (1 + index / 10)
-            # Место среди песен своего исполнителя: слава самого исполнителя на отбор не влияет.
+            # place — место среди песен своего исполнителя. Известность группы (fame) важна только для «Известного».
             if level == "known":
-                score *= .3 + 1.4 * (.7 if item["place"] is None else item["place"])
+                score *= (.3 + 1.4 * (.7 if item["place"] is None else item["place"])) * (.3 + 1.4 * item.get("fame", .6))
             elif level == "rare":
                 score *= .2 if item["place"] is None else 1.7 - 1.4 * item["place"]
             entry = merged.setdefault(track_key(item["artist"], item["title"]), {**item, "scores": [], "seeds": [], "sources": []})

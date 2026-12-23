@@ -401,3 +401,32 @@ def test_navidrome_connection(client, monkeypatch):
     assert len(asked) == count  # На чужой адрес сохранённый пароль не ушёл.
     client.delete("/api/navidrome")
     assert client.get("/api/navidrome").get_json()["connected"] is False
+
+
+def test_known_prefers_famous_neighbours(monkeypatch, client):
+    def answer(url, params):
+        if url.endswith("/search/artist"):
+            return {"data": [{"id": 1, "name": params["q"], "nb_fan": 9}]}
+        if url.endswith("/related"):
+            return {"data": [{"id": 100 + n, "name": f"Группа {n}", "nb_fan": n} for n in range(20)]}
+        number = int(url.split("/")[-2]) - 100
+        return {"data": [{"title": f"Песня {n}", "artist": {"name": f"Группа {number}"}, "link": ""} for n in range(20)]}
+    reply(monkeypatch, answer)
+    bands = lambda level: {int(item["artist"].split()[1]) for _ in range(30)  # noqa: E731
+                           for item in sources.similar("deezer", "Ария", "", level, 3)}
+    assert min(bands("known")) >= 10
+    assert min(bands("rare")) < 5  # Остальные режимы известность группы не учитывают.
+
+
+def test_known_ranks_yandex_by_likes(monkeypatch, client):
+    def track(number, likes):
+        return {"id": number, "title": f"Песня {number}", "artists": [{"id": number, "name": f"Группа {number}"}], "albums": [{"likesCount": likes}]}
+
+    def answer(url, params):
+        if url.endswith("/similar"):
+            return {"result": {"similarTracks": [track(2, 5), track(3, 9000)]}}
+        return {"result": {"tracks": {"results": [track(1, 0)]}}}
+    reply(monkeypatch, answer)
+    found = sources.similar("yandex", "Группа 1", "Песня 1", "known", 3)
+    merged = wave.rank([(("Группа 1", ""), "yandex", found)], "known")
+    assert max(merged.values(), key=lambda item: item["score"])["artist"] == "Группа 3"
