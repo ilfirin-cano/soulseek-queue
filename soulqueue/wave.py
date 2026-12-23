@@ -452,47 +452,8 @@ def verified(merged, pool):
     return {key: item for key, item in merged.items() if not item.get("check") or key in good}
 
 
-active, active_lock, warming = {"waves": 0}, threading.Lock(), threading.Lock()
-
-
-def warm_up(names):
-    """После подбора спокойно, по одному запросу, дочитать каталоги Deezer: следующий подбор возьмёт их из памяти."""
-    if not warming.acquire(blocking=False):
-        return
-    try:
-        for name in names:
-            found = wave_sources.deezer_artist(name)
-            related = wave_sources.deezer_get(f"/artist/{found['id']}/related", limit=20)[:8] if found else []
-            for near in ([found] if found else []) + related:
-                if active["waves"]:
-                    return  # Пользователь снова подбирает: не занимаем лимит запросов.
-                wave_sources.deezer_top(near["id"])
-                time.sleep(.1)
-    except Exception as exc:
-        log.info("Wave warm-up stopped: %s", exc)
-    finally:
-        warming.release()
-
-
-def start_warm_up():
-    threading.Thread(target=warm_up, args=(artists(),), name="wave-warm-up", daemon=True).start()
-
-
 def recommend(limit=25, level="known", source="auto", job_id=None):
     """Подобрать треки. Ничего не ищет в Soulseek и не ставит в очередь."""
-    with active_lock:
-        active["waves"] += 1
-    try:
-        result = _recommend(limit, level, source, job_id)
-    finally:
-        with active_lock:
-            active["waves"] -= 1
-    if any(row["name"] == NAMES["deezer"] and row["tracks"] for row in result["sources"]):
-        start_warm_up()
-    return result
-
-
-def _recommend(limit, level, source, job_id):
     if level not in LEVELS:
         raise ValueError("Неизвестная настройка известности.")
     if source != "auto" and source not in NAMES:

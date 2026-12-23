@@ -10,11 +10,10 @@ from soulqueue.db import connect
 
 
 @pytest.fixture(autouse=True)
-def clean(monkeypatch):
+def clean():
     for store in (sources.cache, wave.down, wave.failures):
         store.clear()
     wave.forget_navidrome()
-    monkeypatch.setattr(wave, "start_warm_up", lambda *args: None)
 
 
 def song(artist, title, popularity=None, **extra):
@@ -204,7 +203,7 @@ def test_yandex_answers_are_parsed(monkeypatch):
         response.status_code = 200
         response._content = json.dumps({"result": replies[url.split("yandex.net")[1]]}).encode()
         return response
-    monkeypatch.setattr(sources.http, "get", get)
+    monkeypatch.setattr(requests, "get", get)
     found = sources.yandex_similar("Crash Test", "Ария", lambda items: items[0])
     assert [(item["artist"], item["title"]) for item in found] == [("Чёрный Обелиск", "Человек")]
 
@@ -214,7 +213,7 @@ def test_blocked_country_is_explained(monkeypatch):
         response = requests.Response()
         response.status_code = 451
         return response
-    monkeypatch.setattr(sources.http, "get", get)
+    monkeypatch.setattr(requests, "get", get)
     with pytest.raises(sources.SourceError, match="в стране") as error:
         sources.yandex_similar("Ария", "", lambda items: items[0])
     assert error.value.refused
@@ -226,7 +225,7 @@ def test_connection_is_retried_once(monkeypatch):
     def get(url, **kwargs):
         calls.append(url)
         raise requests.ConnectionError
-    monkeypatch.setattr(sources.http, "get", get)
+    monkeypatch.setattr(requests, "get", get)
     with pytest.raises(sources.SourceError) as error:
         sources.get_json("Deezer", "https://example.test")
     assert len(calls) == 2 and not error.value.refused
@@ -261,7 +260,7 @@ def reply(monkeypatch, answer):
         response.status_code = 200
         response._content = json.dumps(answer(url, params or {})).encode()
         return response
-    monkeypatch.setattr(sources.http, "get", get)
+    monkeypatch.setattr(requests, "get", get)
     return asked
 
 
@@ -326,18 +325,6 @@ def test_progress_tells_what_is_happening(client, monkeypatch):
     assert any("Deezer · " in line and "ищу исполнителя" in line for line in seen[0]["active"])
     assert "Собираю список" in [line["text"] for line in result["log"]]
     assert client.get("/api/wave/progress/abc").get_json()["active"] == []
-
-
-def test_warm_up_yields_to_new_wave(monkeypatch):
-    steps = []
-    monkeypatch.setattr(sources, "deezer_artist", lambda artist: {"id": 1})
-    monkeypatch.setattr(sources, "deezer_get", lambda path, **params: [{"id": n} for n in range(20)])
-    monkeypatch.setattr(sources, "deezer_top", steps.append)
-    wave.warm_up(["Ария"])
-    assert len(steps) == 9
-    monkeypatch.setitem(wave.active, "waves", 1)
-    wave.warm_up(["Ария", "Queen"])
-    assert len(steps) == 9 and not wave.warming.locked()
 
 
 def test_upgrade_restores_first_wave(client):
@@ -413,3 +400,29 @@ def test_file_finished_after_forget_stays_forgotten(client, add_track):
         db.execute("INSERT INTO playlist_entries(playlist_id,position,path,title,track_id,created) VALUES('p',1,'a','Louna - Мама','t',?)",
                    (time.time() + 9,))
     assert wave.excluded_keys([])[0] == set()
+
+
+def test_requests_do_not_share_cookies(client):
+    """Cookie, выданная источником, не возвращается ему: иначе ответы Яндекса зависят от прошлых запросов."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.headers.get("Cookie"))
+            self.send_response(200)
+            self.send_header("Set-Cookie", "yandexuid=1; Path=/")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        for _ in range(3):
+            sources.get_json("Тест", f"http://127.0.0.1:{server.server_port}/")
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert seen == [None] * 3

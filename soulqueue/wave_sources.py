@@ -74,11 +74,6 @@ def say(text):
         report(text)
 
 
-# Общие соединения: новое рукопожатие на каждый запрос занимало до половины времени.
-http = requests.Session()
-http.mount("https://", requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=40))
-
-
 class Limiter:
     """Не больше count запросов за period секунд."""
 
@@ -113,12 +108,13 @@ def cached(key, load):
 
 
 def get_json(name, url, params=None, headers=None):
+    # Каждый запрос отдельный, без общей сессии: с её cookie Яндекс узнаёт посетителя, и ответы могут меняться.
     headers = {"User-Agent": USER_AGENT, **(headers or {})}
     try:
         try:
-            response = http.get(url, params=params, headers=headers, timeout=TIMEOUT)
+            response = requests.get(url, params=params, headers=headers, timeout=TIMEOUT)
         except requests.RequestException:
-            response = http.get(url, params=params, headers=headers, timeout=TIMEOUT)
+            response = requests.get(url, params=params, headers=headers, timeout=TIMEOUT)
     except requests.Timeout as exc:
         raise SourceError(f"{name} отвечает слишком долго") from exc
     except requests.RequestException as exc:
