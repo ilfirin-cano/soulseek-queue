@@ -350,7 +350,7 @@ function toggleSettings(open) {
 }
 $('#settings-open').onclick = event => {
   if (!settingsPanel.hidden) return toggleSettings(false);
-  act(event.currentTarget, async () => {
+  return act(event.currentTarget, async () => {
     const values = await api('/api/settings');
     for (const field of settingsForm.elements) {
       if (CHECKBOXES.includes(field.name)) field.checked = values[field.name];
@@ -358,8 +358,36 @@ $('#settings-open').onclick = event => {
     }
     settingsForm.elements.api_key.value = '';
     settingsForm.elements.api_key.placeholder = values.api_key_set ? 'Сохранён · введите новый для замены' : 'Не задан';
+    await loadNavidrome();
     toggleSettings(true);
     settingsForm.elements.slskd_url.focus();
+  });
+};
+const navidromeForm = $('#navidrome-form');
+async function loadNavidrome() {
+  const {url, username, password_set, connected, saved} = await api('/api/navidrome');
+  Object.assign(navidromeForm.elements.url, {value: url});
+  Object.assign(navidromeForm.elements.username, {value: username});
+  Object.assign(navidromeForm.elements.password, {value: '', placeholder: password_set ? 'Сохранён · введите новый для замены' : 'Не задан'});
+  $('#navidrome-state').textContent = !connected ? 'Не подключён.' : saved ? 'Подключён.' : 'Подключён через файл .env.';
+  $('#navidrome-forget').hidden = !saved;
+}
+navidromeForm.onsubmit = event => {
+  event.preventDefault();
+  act(navidromeForm.querySelector('.full'), async () => {
+    await api('/api/navidrome', {method: 'PUT', body: Object.fromEntries(new FormData(navidromeForm))});
+    toast('Navidrome подключён');
+    await loadNavidrome();
+    await loadWaveConfig();
+  });
+};
+$('#navidrome-forget').onclick = event => {
+  const button = event.currentTarget;
+  act(button, async () => {
+    if (!await ask({title: 'Удалить подключение к Navidrome?', text: 'Адрес, имя и пароль будут стёрты из приложения.', ok: 'Удалить', danger: true})) return;
+    await api('/api/navidrome', {method: 'DELETE'});
+    await loadNavidrome();
+    await loadWaveConfig();
   });
 };
 $('#settings-close').onclick = () => { toggleSettings(false); $('#settings-open').focus(); };
@@ -455,7 +483,8 @@ async function loadWaveConfig() {
     config.history ? `в истории ${tracksWord(config.history)}` : 'история не загружена'].join(', ');
   $('#wave-clear').hidden = !config.history;
   $('#wave-navidrome').textContent = config.navidrome
-    ? 'Недавние, частые и любимые песни из Navidrome учитываются сами.' : 'Navidrome не настроен, его прослушивания не учитываются.';
+    ? 'Недавние, частые и любимые песни из Navidrome учитываются сами.' : 'Navidrome не подключён, его прослушивания не учитываются.';
+  $('#wave-navidrome-open').textContent = config.navidrome ? 'Настройки подключения' : 'Подключить Navidrome';
 }
 function waveMessage(text) {
   $('#wave-block').hidden = Boolean(text);
@@ -488,18 +517,46 @@ $('#wave-clear').onclick = event => {
     await loadWaveConfig();
   });
 };
+$('#wave-navidrome-open').onclick = event => act(event.currentTarget, async () => {
+  if (settingsPanel.hidden) await $('#settings-open').onclick({currentTarget: $('#settings-open')});
+  navidromeForm.scrollIntoView();
+  navidromeForm.elements.url.focus();
+});
+/* Пока сервер подбирает треки, показываем, чем он занят. */
+function showWaveProgress({stage = 'Начинаю', seconds = 0, active = [], sources = []}) {
+  $('#wave-stage').textContent = `${stage}… ${seconds.toFixed(0)} с`;
+  $('#wave-counts').innerHTML = sources.map(row => `<li>${esc(row.name)}: ${row.asked ? `ответов ${row.answered} из ${row.asked}, вариантов ${row.tracks}` : ''}${row.error ? `${row.asked ? ' · ' : ''}${esc(row.error)}` : ''}</li>`).join('');
+  $('#wave-active').innerHTML = active.slice(0, 6).map(text => `<li>${esc(text)}</li>`).join('') + (active.length > 6 ? `<li>и ещё ${active.length - 6}</li>` : '');
+}
+async function followWave(job, running) {
+  while (running()) {
+    const state = await api(`/api/wave/progress/${job}`).catch(() => ({}));
+    if (running() && state.stage) showWaveProgress(state);
+    await new Promise(resolve => setTimeout(resolve, 400));
+  }
+}
 $('#wave-form').onsubmit = event => {
   event.preventDefault();
-  waveMessage('Подбираю похожие треки…');
+  $('#wave-block').hidden = $('#wave-message').hidden = $('#wave-log').hidden = true;
   $('#wave-sources').textContent = '';
+  $('#wave-progress').hidden = false;
+  showWaveProgress({});
   act($('#wave-load'), async () => {
-    let result;
+    let result, running = true;
+    const job = `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+    followWave(job, () => running);
     try {
       result = await api('/api/wave/recommendations', {method: 'POST', body: {
-        limit: $('#wave-limit').value, level: $('#wave-level').value, source: $('#wave-source').value}});
+        limit: $('#wave-limit').value, level: $('#wave-level').value, source: $('#wave-source').value, job}});
     } catch (error) {
       return waveMessage(error.message);
+    } finally {
+      running = false;
+      $('#wave-progress').hidden = true;
     }
+    $('#wave-log').hidden = false;
+    $('#wave-log summary').textContent = `Как подбиралось · ${result.seconds.toFixed(1)} с`;
+    $('#wave-log ol').innerHTML = result.log.map(line => `<li>${line.at.toFixed(1)} с · ${esc(line.text)}</li>`).join('');
     wave = result.items;
     $('#wave-sources').textContent = [
       ...result.sources.map(source => source.tracks ? `${source.name}: ${tracksWord(source.tracks)}${source.error ? ', были сбои' : ''}` : source.error),

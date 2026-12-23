@@ -76,6 +76,7 @@ def init_db():
             key TEXT PRIMARY KEY, artist TEXT NOT NULL, title TEXT NOT NULL,
             plays INTEGER NOT NULL, last_played REAL NOT NULL)""")
         db.execute("CREATE TABLE IF NOT EXISTS wave_shown (key TEXT PRIMARY KEY, shown REAL NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS wave_cache (key TEXT PRIMARY KEY, at REAL NOT NULL, value TEXT NOT NULL)")
         existing = {row["name"] for row in db.execute("PRAGMA table_info(tracks)")}
         for name, definition in ADDED_COLUMNS.items():
             if name not in existing:

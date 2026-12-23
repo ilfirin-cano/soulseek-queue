@@ -1,22 +1,26 @@
 import json
+import threading
 import time
 
 import pytest
 import requests
 
-from soulqueue import wave, wave_sources as sources
+from soulqueue import navidrome, wave, wave_sources as sources
 from soulqueue.db import connect
 
 
 @pytest.fixture(autouse=True)
-def clean():
+def clean(monkeypatch):
     for store in (sources.cache, wave.down, wave.failures):
         store.clear()
-    wave.navidrome_cache.update(at=0.0, songs=[])
+    sources.unsaved.clear()
+    wave.forget_navidrome()
+    monkeypatch.setattr(wave, "start_warm_up", lambda *args: None)
+    monkeypatch.setattr(wave, "GRACE", 0)
 
 
-def song(artist, title, popularity=None, **extra):
-    return {"artist": artist, "title": title, "popularity": popularity, "url": "", **extra}
+def song(artist, title, place=None, **extra):
+    return {"artist": artist, "title": title, "place": place, "url": "", **extra}
 
 
 @pytest.fixture
@@ -24,7 +28,7 @@ def answers(monkeypatch):
     """Подменить источники: имя -> список треков или исключение. Запоминает обращения."""
     table, calls = {}, []
 
-    def similar(source, artist, title, pick):
+    def similar(source, artist, title, level, near):
         calls.append(source)
         value = table.get(source, [])
         if isinstance(value, Exception):
@@ -56,7 +60,7 @@ def test_unwanted_versions(title, ok):
 
 
 def test_recommendations_do_not_touch_queue(client, answers):
-    answers["yandex"] = [song(f"Группа {n}", f"Песня {n}", n) for n in range(30)]
+    answers["yandex"] = [song(f"Группа {n}", f"Песня {n}") for n in range(30)]
     result = ask(client, limit=10).get_json()
     assert len(result["items"]) == 10
     assert set(answers["calls"]) == {"yandex"}  # Яндекса хватило, запасные источники не нужны.
@@ -66,7 +70,7 @@ def test_recommendations_do_not_touch_queue(client, answers):
 
 def test_reserves_replace_refused_yandex(client, answers):
     answers["yandex"] = sources.SourceError("Яндекс недоступен", refused=True)
-    answers["deezer"] = [song("Louna", "Мама", 5), song("Кипелов", "Я свободен", 9)]
+    answers["deezer"] = [song("Louna", "Мама"), song("Кипелов", "Я свободен")]
     answers["listenbrainz"] = [song("Кипелов", "Я свободен")]
     answers["youtube"] = [song("Мусор", "Ролик", check=True), song("Эпидемия", "Дорога домой", check=True)]
     result = ask(client).get_json()
@@ -107,7 +111,7 @@ def test_no_more_than_two_songs_per_artist(client, answers):
 
 @pytest.mark.parametrize("level,first", [("known", "Известная"), ("rare", "Редкая")])
 def test_level_prefers_popularity(level, first):
-    merged = wave.rank([(("Ария", ""), {"yandex": [song("Известная", "Песня", 900), song("Редкая", "Песня", 1)]})], level)
+    merged = wave.rank([(("Ария", ""), "deezer", [song("Известная", "Песня", 1), song("Редкая", "Песня", 0)])], level)
     assert max(merged.values(), key=lambda item: item["score"])["artist"] == first
 
 
@@ -155,8 +159,8 @@ def test_history_is_replaced_and_deleted(client):
 def test_seeds_mix_history_and_artists():
     history = [(f"Из истории {n}", "Песня", n, n) for n in range(50)]
     seeds = wave.choose_seeds(history, [f"Из списка {n}" for n in range(20)])
-    assert len(seeds) == 10 and sum(title == "Песня" for _, title in seeds) == 6
-    assert len({artist for artist, _ in seeds}) == 10
+    assert len(seeds) == wave.SEEDS and sum(title == "Песня" for _, title in seeds) == 5
+    assert len({artist for artist, _ in seeds}) == wave.SEEDS
 
 
 def test_search_first_download_later(client, answers, slskd):
@@ -202,9 +206,9 @@ def test_yandex_answers_are_parsed(monkeypatch):
         response.status_code = 200
         response._content = json.dumps({"result": replies[url.split("yandex.net")[1]]}).encode()
         return response
-    monkeypatch.setattr(requests, "get", get)
-    found = sources.yandex_similar("Crash Test", "Ария", lambda items: items[0])
-    assert [(item["artist"], item["title"], item["popularity"]) for item in found] == [("Чёрный Обелиск", "Человек", 1240)]
+    monkeypatch.setattr(sources.http, "get", get)
+    found = sources.yandex_similar("Crash Test", "Ария", "known", 3)
+    assert [(item["artist"], item["title"]) for item in found] == [("Чёрный Обелиск", "Человек")]
 
 
 def test_blocked_country_is_explained(monkeypatch):
@@ -212,9 +216,9 @@ def test_blocked_country_is_explained(monkeypatch):
         response = requests.Response()
         response.status_code = 451
         return response
-    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(sources.http, "get", get)
     with pytest.raises(sources.SourceError, match="в стране") as error:
-        sources.yandex_similar("Ария", "", lambda items: items[0])
+        sources.yandex_similar("Ария", "", "known", 3)
     assert error.value.refused
 
 
@@ -224,7 +228,7 @@ def test_connection_is_retried_once(monkeypatch):
     def get(url, **kwargs):
         calls.append(url)
         raise requests.ConnectionError
-    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(sources.http, "get", get)
     with pytest.raises(sources.SourceError) as error:
         sources.get_json("Deezer", "https://example.test")
     assert len(calls) == 2 and not error.value.refused
@@ -247,3 +251,153 @@ def test_navidrome_history(monkeypatch):
     songs = {row[1]: row for row in wave.navidrome_history()}
     assert set(songs) == {"Штиль", "Mustapha"}
     assert songs["Штиль"][2] == 3 and abs(songs["Штиль"][3] - time.mktime((2025, 12, 31, 12, 0, 0, 0, 0, -1))) < 7200
+
+
+# Известность считается среди песен исполнителя, а не между исполнителями.
+
+def catalog(size=40):
+    return [{"artist": "Queen", "title": f"Песня {n}", "url": ""} for n in range(size)]
+
+
+def test_level_chooses_place_inside_catalog():
+    for _ in range(30):
+        assert all(item["place"] > .7 for item in sources.by_level(catalog(), "known"))
+        assert all(item["place"] <= .5 for item in sources.by_level(catalog(), "rare"))
+        spread = sorted(item["place"] for item in sources.by_level(catalog(), "mixed"))
+        assert spread[0] < .3 and spread[-1] > .7
+    assert len(sources.by_level(catalog(2), "rare")) == 2
+    assert sources.by_level([], "rare") == []
+
+
+def reply(monkeypatch, answer):
+    """Подменить сеть: answer(url, params) возвращает разобранный JSON. Запоминает адреса."""
+    asked = []
+
+    def get(url, params=None, **kwargs):
+        asked.append(url)
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(answer(url, params or {})).encode()
+        return response
+    monkeypatch.setattr(sources.http, "get", get)
+    return asked
+
+
+def test_deezer_rare_songs_of_famous_artist(monkeypatch, client):
+    def answer(url, params):
+        if url.endswith("/search/artist"):
+            return {"data": [{"id": 1, "name": params["q"], "nb_fan": 9}]}
+        if url.endswith("/related"):
+            return {"data": [{"id": 2, "name": "Queen"}]}
+        return {"data": [{"title": f"Песня {n}", "artist": {"name": "Queen"}, "link": ""} for n in range(100)]}
+    asked = reply(monkeypatch, answer)
+    numbers = lambda level: [int(item["title"].split()[1]) for item in sources.similar("deezer", "Ария", "", level, 3)]  # noqa: E731
+    assert min(numbers("rare")) >= 50 and max(numbers("known")) < 10
+    assert len(asked) == 3  # Второй подбор взял каталог из кэша.
+    sources.save_cache()
+    sources.cache.clear()
+    numbers("rare")
+    assert len(asked) == 3  # Кэш пережил перезапуск.
+
+
+def test_yandex_rare_goes_to_song_lists(monkeypatch, client):
+    def track(number, artist, artist_id):
+        return {"id": number, "title": f"Песня {number}", "artists": [{"id": artist_id, "name": artist}]}
+
+    def answer(url, params):
+        if url.endswith("/search"):
+            return {"result": {"tracks": {"results": [track(1, "Ария", 5)]}}}
+        if url.endswith("/similar"):
+            return {"result": {"similarTracks": [track(2, "Кипелов", 7), track(3, "Ария", 5)]}}
+        assert "/artists/7/" in url
+        return {"result": {"tracks": [track(100 + n, "Кипелов", 7) for n in range(50)]}}
+    reply(monkeypatch, answer)
+    found = sources.similar("yandex", "Ария", "Песня 1", "rare", 3)
+    assert found and all(item["artist"] == "Кипелов" and int(item["title"].split()[1]) >= 125 for item in found)
+
+
+def test_slow_source_is_not_awaited(client, monkeypatch):
+    release = threading.Event()
+
+    def similar(source, artist, title, level, near):
+        if source == "youtube":
+            release.wait(5)
+            return []
+        return [] if source == "yandex" else [song(f"{artist} {n}", source) for n in range(8)]
+    monkeypatch.setattr(sources, "similar", similar)
+    result = ask(client, limit=10).get_json()
+    release.set()
+    assert len(result["items"]) == 10 and result["seconds"] < 3
+
+
+def test_silent_yandex_is_backed_up(client, monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(wave, "HEDGE", .1)
+
+    def similar(source, artist, title, level, near):
+        if source == "yandex":
+            release.wait(5)
+            return []
+        return [song(f"{artist} {n}", "Песня") for n in range(8)]
+    monkeypatch.setattr(sources, "similar", similar)
+    result = ask(client, limit=10).get_json()
+    release.set()
+    assert len(result["items"]) == 10 and result["seconds"] < 3
+
+
+def test_progress_tells_what_is_happening(client, monkeypatch):
+    seen = []
+
+    def similar(source, artist, title, level, near):
+        sources.say("ищу исполнителя")
+        seen.append(wave.progress("abc"))
+        return [song(artist + "!", "Песня")]
+    monkeypatch.setattr(sources, "similar", similar)
+    assert client.get("/api/wave/progress/abc").get_json() == {}
+    result = ask(client, source="deezer", job="abc").get_json()
+    assert any("Deezer · " in line and "ищу исполнителя" in line for line in seen[0]["active"])
+    assert "Собираю список" in [line["text"] for line in result["log"]]
+    assert client.get("/api/wave/progress/abc").get_json()["active"] == []
+
+
+def test_warm_up_yields_to_new_wave(client, monkeypatch):
+    steps = []
+
+    def warm(source, artist):
+        for _ in range(3):
+            steps.append(artist)
+            yield
+    monkeypatch.setattr(sources, "warm", warm)
+    wave.warm_up(["deezer"], ["Ария"])
+    assert len(steps) == 3
+    monkeypatch.setitem(wave.active, "waves", 1)
+    wave.warm_up(["deezer"], ["Ария", "Queen"])
+    assert len(steps) == 4 and not wave.warming.locked()
+
+
+def test_navidrome_connection(client, monkeypatch):
+    asked = []
+
+    def get(url, params=None, **kwargs):
+        asked.append((url, params))
+        good = navidrome.hashlib.md5(("pa55w0rd" + params["s"]).encode()).hexdigest() == params["t"]
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps({"subsonic-response": {"status": "ok"} if good else {
+            "status": "failed", "error": {"code": 40, "message": "Wrong username or password"}}}).encode()
+        return response
+    monkeypatch.setattr(navidrome.requests, "get", get)
+    body = {"url": "http://music:4533/", "username": "me", "password": "bad"}
+    assert "не принял" in client.put("/api/navidrome", json=body).get_json()["error"]
+    assert client.get("/api/navidrome").get_json()["connected"] is False
+    assert client.put("/api/navidrome", json={**body, "password": "pa55w0rd"}).status_code == 200
+    shown = client.get("/api/navidrome").get_json()
+    assert shown["connected"] and shown["url"] == "http://music:4533" and "pa55w0rd" not in json.dumps(shown)
+    assert "pa55w0rd" not in client.get("/api/settings").get_data(as_text=True)
+    assert client.get("/api/wave/config").get_json()["navidrome"] is True
+    assert client.put("/api/navidrome", json={**body, "password": ""}).status_code == 200  # Пароль уже известен.
+    count = len(asked)
+    assert client.put("/api/navidrome", json={**body, "url": "http://other", "password": ""}).status_code == 400
+    assert len(asked) == count  # На чужой адрес сохранённый пароль не ушёл.
+    client.delete("/api/navidrome")
+    assert client.get("/api/navidrome").get_json()["connected"] is False

@@ -1,25 +1,33 @@
 """Источники похожих треков для «Волны»: Яндекс.Музыка, Deezer, ListenBrainz и YouTube Music.
 
-Каждый источник получает исполнителя и, если известно, название песни, а возвращает
-список словарей artist, title, popularity (None, если источник её не сообщает).
+Каждый источник получает исполнителя, название песни (может быть пустым), уровень известности
+и число соседних исполнителей, а возвращает список словарей artist, title, url и place.
+place — место песни среди песен её исполнителя: 1 — самая популярная, 0 — наименее, None — неизвестно.
 """
+import json
+import random
 import re
+import sqlite3
 import threading
 import time
 import unicodedata
+from collections import deque
 
 import requests
 
+from .db import connect
+
 TIMEOUT = 5
-CACHE_SECONDS = 24 * 3600
+CACHE_SECONDS = 7 * 24 * 3600
 CACHE_LIMIT = 4000
 DOWN_SECONDS = 300
+PER_NEIGHBOUR = 4     # песен от каждого соседнего исполнителя
 USER_AGENT = "SoulseekQueue/1.0"
 LB_ALGORITHM = "session_based_days_9000_session_300_contribution_5_threshold_15_limit_50_skip_30"
 
 UNWANTED = re.compile(
     r"\b(covers?|remix|rmx|karaoke|instrumental|playthrough|remake|live|demo|tribute|mashup|sped up|slowed|nightcore|"
-    r"christmas|xmas|santa|jingle|reaction|lesson|tutorial)\b|кавер|ремикс|караоке|минус(овка)?\b(?!\s*[-—])|концерт|акустик|"
+    r"christmas|xmas|santa|jingle|rudolph|reindeer|reaction|lesson|tutorial)\b|кавер|ремикс|караоке|минус(овка)?\b(?!\s*[-—])|концерт|акустик|"
     r"пародия|новогод|рождеств|разбор", re.I)
 BRACKETS = re.compile(r"\s*[\(\[].*?[\)\]]")
 TRANSLIT = str.maketrans({
@@ -65,45 +73,92 @@ def wanted(artist, title, version=""):
 
 
 class Limiter:
-    """Не больше count запросов за period секунд."""
+    """Не больше count запросов за любые period секунд; первые уходят без пауз."""
 
     def __init__(self, count, period):
-        self.gap, self.next, self.lock = period / count, 0.0, threading.Lock()
+        self.period, self.times, self.lock = period, deque(maxlen=count), threading.Lock()
 
     def wait(self):
         with self.lock:
             now = time.monotonic()
-            at = max(now, self.next)
-            self.next = at + self.gap
+            full = len(self.times) == self.times.maxlen
+            at = max(now, self.times[0] + self.period) if full else now
+            self.times.append(at)
         if at > now:
             time.sleep(at - now)
 
 
-cache, cache_lock = {}, threading.Lock()
+# Чем занят текущий поток: подбор показывает это пользователю.
+current = threading.local()
+
+
+def say(text):
+    report = getattr(current, "report", None)
+    if report:
+        report(text)
+
+
+# Кэш каталогов: в памяти и в базе, чтобы повторный подбор и перезапуск не начинали всё заново.
+cache, unsaved, cache_lock, key_locks = {}, {}, threading.Lock(), {}
+
+
+def remembered(key):
+    with cache_lock:
+        entry = cache.get(key)
+    if not entry:
+        try:
+            with connect() as db:
+                row = db.execute("SELECT at,value FROM wave_cache WHERE key=?", (key,)).fetchone()
+            entry = (row["at"], json.loads(row["value"])) if row else None
+        except (sqlite3.Error, ValueError):
+            entry = None
+        if entry:
+            with cache_lock:
+                cache[key] = entry
+    return entry[1] if entry and time.time() - entry[0] < CACHE_SECONDS else None
 
 
 def cached(key, load):
-    now = time.time()
+    key = json.dumps(key, ensure_ascii=False)
     with cache_lock:
-        entry = cache.get(key)
-        if entry and now - entry[0] < CACHE_SECONDS:
-            return entry[1]
-    value = load()
-    if value:  # Пустой ответ может быть временным, его не запоминаем.
-        with cache_lock:
-            if len(cache) >= CACHE_LIMIT:
-                cache.clear()
-            cache[key] = (now, value)
+        lock = key_locks.setdefault(key, threading.Lock())
+    with lock:  # Одинаковый вопрос из соседних потоков задаётся один раз.
+        value = remembered(key)
+        if value is None:
+            value = load()
+            if value:  # Пустой ответ может быть временным, его не запоминаем.
+                with cache_lock:
+                    if len(cache) >= CACHE_LIMIT:
+                        cache.clear()
+                    cache[key] = unsaved[key] = (time.time(), value)
+    with cache_lock:
+        key_locks.pop(key, None)
     return value
+
+
+def save_cache():
+    with cache_lock:
+        rows = [(key, at, json.dumps(value, ensure_ascii=False)) for key, (at, value) in unsaved.items()]
+        unsaved.clear()
+    with connect() as db:
+        db.execute("DELETE FROM wave_cache WHERE at<?", (time.time() - CACHE_SECONDS,))
+        db.executemany("INSERT OR REPLACE INTO wave_cache(key,at,value) VALUES(?,?,?)", rows)
+
+
+# Общие соединения: новое рукопожатие на каждый запрос занимало до половины времени.
+http = requests.Session()
+http.mount("https://", requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=40))
 
 
 def get_json(name, url, params=None, headers=None):
     headers = {"User-Agent": USER_AGENT, **(headers or {})}
     try:
         try:
-            response = requests.get(url, params=params, headers=headers, timeout=TIMEOUT)
+            response = http.get(url, params=params, headers=headers, timeout=TIMEOUT)
+        except requests.Timeout:
+            raise
         except requests.RequestException:
-            response = requests.get(url, params=params, headers=headers, timeout=TIMEOUT)
+            response = http.get(url, params=params, headers=headers, timeout=TIMEOUT)
     except requests.Timeout as exc:
         raise SourceError(f"{name} отвечает слишком долго") from exc
     except requests.RequestException as exc:
@@ -120,59 +175,100 @@ def get_json(name, url, params=None, headers=None):
         raise SourceError(f"{name} прислал не JSON") from exc
 
 
+def by_level(tracks, level, count=PER_NEIGHBOUR):
+    """Выбрать песни исполнителя нужной известности. tracks идут от самой популярной к наименее."""
+    unique = {}
+    for track in tracks:
+        unique.setdefault(norm(clean_title(track["title"])), track)
+    size = len(unique)
+    places = list(range(size))
+    if level == "known":
+        chosen = random.sample(places[:10], min(count, size, 10))
+    elif level == "rare":
+        # Нижняя половина списка, но у исполнителя с парой песен выбирать не из чего.
+        half = places[min(size // 2, max(0, size - count)):]
+        chosen = random.sample(half, min(count, len(half)))
+    else:
+        count = min(count, size)
+        chosen = [random.randrange(size * part // count, size * (part + 1) // count) for part in range(count)]
+        random.shuffle(chosen)
+    rows = list(unique.values())
+    return [{"artist": rows[index]["artist"], "title": clean_title(rows[index]["title"]), "url": rows[index]["url"],
+             "place": 1 - index / max(1, size - 1)} for index in chosen]
+
+
+def in_turn(groups):
+    """Сначала по одной песне каждого исполнителя: иначе первый сосед займёт весь верх списка."""
+    return [group[turn] for turn in range(max(map(len, groups), default=0)) for group in groups if turn < len(group)]
+
+
 # Яндекс.Музыка: неофициальный, но открытый без входа каталог.
-yandex_limit = Limiter(8, 1)
+yandex_limit = Limiter(10, 1)
 
 
-def yandex_get(path, **params):
+def yandex_get(keep, path, **params):
+    """keep оставляет от ответа только нужное: полный занимает сотни килобайт."""
     def load():
         yandex_limit.wait()
         data = get_json("Яндекс.Музыка", "https://api.music.yandex.net" + path, params, {"Accept-Language": "ru"})
-        return (data or {}).get("result")
-    return cached(("yandex", path, tuple(sorted(params.items()))), load) or {}
+        return keep((data or {}).get("result") or {})
+    return cached(["yandex", path, sorted(params.items())], load) or []
 
 
-def yandex_artist(track):
-    artists = track.get("artists") or []
-    return "" if not artists or artists[0].get("various") else artists[0].get("name") or ""
-
-
-def yandex_popular(artist):
-    """Песни исполнителя в порядке, который отдаёт Яндекс."""
-    found = (yandex_get("/search", text=artist, type="artist", page=0, nocorrect="false").get("artists") or {}).get("results") or []
-    match = same_name(found, artist)
-    if not match:
-        return []
-    tracks = yandex_get(f"/artists/{match[0]['id']}/tracks", **{"page": 0, "page-size": 20}).get("tracks") or []
-    return [track for track in tracks if wanted(artist, track.get("title"), track.get("version"))]
-
-
-def yandex_similar(artist, title, pick):
-    track = None
-    if title:
-        found = (yandex_get("/search", text=f"{artist} {title}", type="track", page=0, nocorrect="false").get("tracks") or {}).get("results") or []
-        own = [item for item in found if norm(artist) in [norm(one.get("name")) for one in item.get("artists") or []]]
-        track = next((item for item in own if norm(clean_title(item.get("title"))) == norm(clean_title(title))), None)
-    if not track:
-        popular = yandex_popular(artist)
-        track = pick(popular[:10]) if popular else None
-    if not track:
-        return []
+def yandex_tracks(items):
     result = []
-    for item in yandex_get(f"/tracks/{track['id']}/similar").get("similarTracks") or []:
-        name = yandex_artist(item)
-        if wanted(name, item.get("title"), item.get("version")):
-            likes = max([album.get("likesCount") or 0 for album in item.get("albums") or []], default=0)
-            result.append({"artist": name, "title": clean_title(item["title"]), "popularity": likes,
-                           "url": f"https://music.yandex.ru/track/{item['id']}"})
+    for item in items or []:
+        artists = [artist for artist in item.get("artists") or [] if not artist.get("various")]
+        if artists and wanted(artists[0].get("name"), item.get("title"), item.get("version")):
+            result.append({"id": item["id"], "title": item["title"], "artist": artists[0]["name"], "artist_id": artists[0].get("id"),
+                           "names": [artist.get("name") for artist in artists], "url": f"https://music.yandex.ru/track/{item['id']}"})
     return result
 
 
-# Deezer: открытый каталог, лимит около 50 запросов за 5 секунд.
-deezer_limit = Limiter(45, 5)
+def yandex_songs(artist_id):
+    """До 100 песен исполнителя в порядке, который отдаёт Яндекс: от популярных."""
+    return yandex_get(lambda result: yandex_tracks(result.get("tracks")), f"/artists/{artist_id}/tracks", **{"page": 0, "page-size": 100})
 
 
-def deezer_get(path, **params):
+def yandex_seed(artist, title):
+    if title:
+        say(f"ищу песню «{title}»")
+        found = yandex_get(lambda result: yandex_tracks((result.get("tracks") or {}).get("results")),
+                           "/search", text=f"{artist} {title}", type="track", page=0, nocorrect="false")
+        for track in found:
+            if norm(artist) in map(norm, track["names"]) and norm(clean_title(track["title"])) == norm(clean_title(title)):
+                return track
+    say("ищу исполнителя")
+    found = yandex_get(lambda result: [{"id": item["id"], "name": item.get("name")} for item in (result.get("artists") or {}).get("results") or []],
+                       "/search", text=artist, type="artist", page=0, nocorrect="false")
+    match = same_name(found, artist)
+    songs = yandex_songs(match[0]["id"]) if match else []
+    return random.choice(songs[:10]) if songs else None
+
+
+def yandex_similar(artist, title, level, near):
+    seed = yandex_seed(artist, title)
+    if not seed:
+        return []
+    say(f"запрашиваю похожее на «{clean_title(seed['title'])}»")
+    found = yandex_get(lambda result: yandex_tracks(result.get("similarTracks")), f"/tracks/{seed['id']}/similar")
+    direct = [{"artist": item["artist"], "title": clean_title(item["title"]), "url": item["url"], "place": None} for item in found]
+    if level == "known":
+        return direct
+    # «Похожее» почти всегда известное, поэтому за редким идём в списки песен тех же исполнителей.
+    artists = {item["artist_id"]: item["artist"] for item in found if item["artist_id"] and norm(item["artist"]) != norm(artist)}
+    deep = []
+    for artist_id in random.sample(list(artists), min(near, len(artists))):
+        say(f"выбираю песни у «{artists[artist_id]}»")
+        deep.append(by_level(yandex_songs(artist_id), level))
+    return (in_turn(deep) or direct) if level == "rare" else in_turn([in_turn(deep), direct])
+
+
+# Deezer: открытый каталог, лимит 50 запросов за 5 секунд.
+deezer_limit = Limiter(47, 5)
+
+
+def deezer_get(keep, path, **params):
     def load():
         for _ in range(3):
             deezer_limit.wait()
@@ -181,73 +277,98 @@ def deezer_get(path, **params):
             if code == 4:
                 time.sleep(1.5)
                 continue
-            return data.get("data") if not code else None
+            return [keep(item) for item in data.get("data") or []] if not code else None
         raise SourceError("Deezer: превышен лимит запросов")
-    return cached(("deezer", path, tuple(sorted(params.items()))), load) or []
+    return cached(["deezer", path, sorted(params.items())], load) or []
 
 
-def deezer_top(artist_id):
-    return [track for track in deezer_get(f"/artist/{artist_id}/top", limit=15)
-            if wanted(track["artist"]["name"], track["title"])]
+def deezer_name(item):
+    return {"id": item["id"], "name": item["name"], "fans": item.get("nb_fan") or 0}
+
+
+def deezer_track(item):
+    return {"artist": item["artist"]["name"], "title": item["title"], "url": item.get("link") or ""}
+
+
+def deezer_songs(artist_id):
+    """До 100 песен исполнителя от самой популярной."""
+    return [track for track in deezer_get(deezer_track, f"/artist/{artist_id}/top", limit=100) if wanted(track["artist"], track["title"])]
 
 
 def deezer_artist(artist):
-    return max(same_name(deezer_get("/search/artist", q=artist, limit=25), artist), key=lambda item: item.get("nb_fan") or 0, default=None)
+    say(f"ищу исполнителя «{artist}»")
+    return max(same_name(deezer_get(deezer_name, "/search/artist", q=artist, limit=25), artist), key=lambda item: item["fans"], default=None)
 
 
-def deezer_similar(artist, title, pick):
+def deezer_similar(artist, title, level, near):
     found = deezer_artist(artist)
     if not found:
         return []
-    result = []
-    for near in deezer_get(f"/artist/{found['id']}/related", limit=20)[:8]:
-        for track in deezer_top(near["id"])[:4]:
-            result.append({"artist": near["name"], "title": clean_title(track["title"]), "popularity": track.get("rank"),
-                           "url": track.get("link") or ""})
-    # Сначала по одной песне каждого исполнителя: иначе первый сосед займёт весь верх списка.
-    order = {}
-    for item in result:
-        item["turn"] = order[item["artist"]] = order.get(item["artist"], -1) + 1
-    return sorted(result, key=lambda item: item.pop("turn"))
+    say("запрашиваю похожих исполнителей")
+    related = deezer_get(deezer_name, f"/artist/{found['id']}/related", limit=20)[:12]
+    groups = []
+    for item in random.sample(related, min(near, len(related))):
+        say(f"выбираю песни у «{item['name']}»")
+        groups.append(by_level(deezer_songs(item["id"]), level))
+    return in_turn(groups)
 
 
 def deezer_has(artist, title):
     """Есть ли песня в каталоге Deezer: отсев случайных роликов YouTube."""
-    return any(norm(item["artist"]["name"]) == norm(artist) and norm(clean_title(title)) in norm(item["title"])
-               for item in deezer_get("/search", q=f"{artist} {title}", limit=5))
+    return any(norm(item["artist"]) == norm(artist) and norm(clean_title(title)) in norm(item["title"])
+               for item in deezer_get(deezer_track, "/search", q=f"{artist} {title}", limit=5))
+
+
+def famous_song(artist):
+    """Песня, от которой отталкиваться, если известен только исполнитель."""
+    found = deezer_artist(artist)
+    songs = deezer_songs(found["id"]) if found else []
+    return clean_title(random.choice(songs[:10])["title"]) if songs else ""
+
+
+def deeper(direct, artist, level, near):
+    """ListenBrainz и YouTube советуют известное; песни нужной редкости берём у тех же исполнителей в Deezer."""
+    if level == "known":
+        return direct
+    names = {norm(item["artist"]): item["artist"] for item in direct[:25] if norm(item["artist"]) != norm(artist)}
+    groups = []
+    for name in random.sample(list(names.values()), min(near, len(names))):
+        found = deezer_artist(name)
+        if found:
+            say(f"выбираю песни у «{name}»")
+            groups.append(by_level(deezer_songs(found["id"]), level))
+    return (in_turn(groups) or direct) if level == "rare" else in_turn([in_turn(groups), direct])
 
 
 # ListenBrainz: открытые наборы данных, токен не нужен.
-listenbrainz_limit = Limiter(5, 1)
+listenbrainz_limit = Limiter(6, 1)
 
 
-def listenbrainz_get(url, **params):
+def listenbrainz_get(method, **params):
     def load():
         listenbrainz_limit.wait()
-        return get_json("ListenBrainz", url, params)
-    return cached(("listenbrainz", url, tuple(sorted(params.items()))), load) or []
+        rows = get_json("ListenBrainz", f"https://labs.api.listenbrainz.org/{method}/json", params) or []
+        return [{key: row.get(key) for key in ("recording_mbid", "artist_credit_name", "recording_name", "score")} for row in rows]
+    return cached(["listenbrainz", method, sorted(params.items())], load) or []
 
 
-def listenbrainz_similar(artist, title, pick):
-    labs = "https://labs.api.listenbrainz.org/"
+def listenbrainz_similar(artist, title, level, near):
+    title = title or famous_song(artist)
     if not title:
-        found = deezer_artist(artist)
-        popular = deezer_top(found["id"]) if found else []
-        if not popular:
-            return []
-        title = clean_title(pick(popular[:5])["title"])
-    known = listenbrainz_get(labs + "acr-lookup/json", artist_credit_name=artist, recording_name=title)
+        return []
+    say(f"ищу песню «{title}»")
+    known = listenbrainz_get("acr-lookup", artist_credit_name=artist, recording_name=title)
     if not known:
         return []
-    result, seen = [], set()
-    rows = listenbrainz_get(labs + "similar-recordings/json", recording_mbids=known[0]["recording_mbid"], algorithm=LB_ALGORITHM)
-    for row in sorted(rows, key=lambda row: -(row.get("score") or 0)):
-        name, song = row.get("artist_credit_name"), row.get("recording_name")
-        if wanted(name, song) and track_key(name, song) not in seen:
-            seen.add(track_key(name, song))
-            result.append({"artist": name, "title": clean_title(song), "popularity": None,
-                           "url": f"https://listenbrainz.org/track/{row['recording_mbid']}"})
-    return result
+    say(f"запрашиваю, что слушают вместе с «{title}»")
+    result = {}
+    rows = listenbrainz_get("similar-recordings", recording_mbids=known[0]["recording_mbid"], algorithm=LB_ALGORITHM)
+    for row in sorted(rows, key=lambda row: -(row["score"] or 0)):
+        name, song = row["artist_credit_name"], row["recording_name"]
+        if wanted(name, song):
+            result.setdefault(track_key(name, song), {"artist": name, "title": clean_title(song), "place": None,
+                                                      "url": f"https://listenbrainz.org/track/{row['recording_mbid']}"})
+    return deeper(list(result.values()), artist, level, near)
 
 
 # YouTube Music: неофициальный клиент ytmusicapi, без входа.
@@ -291,34 +412,54 @@ def youtube_radio(artist, title):
 
 
 def youtube_request(artist, title):
+    say(f"ищу песню «{title}»")
     youtube_limit.wait()
     found = youtube().search(f"{artist} {title}")
     wanted_title = norm(clean_title(title))
     seed = next((item for item in found if item.get("videoId") and item.get("resultType") in ("song", "video")
                  and not UNWANTED.search(item.get("title") or "") and wanted_title in norm(item.get("title"))
                  and norm(artist) in norm(item["title"] + "".join(one["name"] for one in item.get("artists") or []))), None)
-    return youtube().get_watch_playlist(videoId=seed["videoId"], radio=True, limit=25)["tracks"][1:] if seed else []
+    if not seed:
+        return []
+    say(f"открываю радио по «{title}»")
+    return [{"videoId": item.get("videoId"), "title": item.get("title"), "videoType": item.get("videoType"),
+             "artists": [{"name": one.get("name")} for one in item.get("artists") or []]}
+            for item in youtube().get_watch_playlist(videoId=seed["videoId"], radio=True, limit=25)["tracks"][1:]]
 
 
-def youtube_similar(artist, title, pick):
+def youtube_similar(artist, title, level, near):
+    title = title or famous_song(artist)
     if not title:
-        found = deezer_artist(artist)
-        popular = deezer_top(found["id"]) if found else []
-        if not popular:
-            return []
-        title = clean_title(pick(popular[:5])["title"])
+        return []
     result = []
-    for item in cached(("youtube", norm(artist), norm(title)), lambda: youtube_radio(artist, title)) or []:
+    for item in cached(["youtube", norm(artist), norm(title)], lambda: youtube_radio(artist, title)) or []:
         name, song = youtube_track(item)
         if wanted(name, song) and not UNWANTED.search(item.get("title") or ""):
-            result.append({"artist": name, "title": song, "popularity": None, "check": True,
+            # У официального аудио данные точны, а случайный ролик ещё нужно сверить с каталогом.
+            result.append({"artist": name, "title": song, "place": None, "check": item.get("videoType") != "MUSIC_VIDEO_TYPE_ATV",
                            "url": f"https://music.youtube.com/watch?v={item['videoId']}"})
-    return result
+    return deeper(result, artist, level, near)
+
+
+def warm(source, artist):
+    """Заранее прочитать в кэш то, что понадобится подбору от этого исполнителя. Отдаёт управление после каждого запроса."""
+    if source == "yandex":
+        yandex_seed(artist, "")
+        yield
+    elif source == "deezer":
+        found = deezer_artist(artist)
+        yield
+        if found:
+            deezer_songs(found["id"])
+            yield
+            for item in deezer_get(deezer_name, f"/artist/{found['id']}/related", limit=20)[:12]:
+                yield
+                deezer_songs(item["id"])
 
 
 NAMES = {"yandex": "Яндекс.Музыка", "deezer": "Deezer", "listenbrainz": "ListenBrainz", "youtube": "YouTube Music"}
 
 
-def similar(source, artist, title, pick):
+def similar(source, artist, title, level, near):
     # Функция ищется при вызове, чтобы тесты могли её подменить.
-    return globals()[f"{source}_similar"](artist, title, pick)
+    return globals()[f"{source}_similar"](artist, title, level, near)

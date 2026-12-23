@@ -116,6 +116,12 @@ progress::-webkit-progress-value{background:var(--green)}
 .lastfm-query-grid{margin-bottom:14px}
 .wave-artists{display:block;margin-top:14px}
 .wave-buttons{margin-top:12px}
+.wave-progress{padding:18px 20px;margin-top:20px}
+.wave-progress ul{list-style:none;margin:10px 0 0;padding:0;font-size:13px;line-height:1.7;overflow-wrap:anywhere}
+#wave-active{color:var(--muted);min-height:9em}
+#wave-log{margin-top:12px}
+#wave-log ol{list-style:none;margin:12px 0 0;padding:0;max-height:320px;overflow:auto;font-size:13px;line-height:1.7;overflow-wrap:anywhere}
+#navidrome-form{margin-top:26px}
 .recommendation-head{margin:20px 0 12px}
 .check-all{display:flex;align-items:center;gap:12px;padding-left:18px;color:var(--text);font-size:14px}
 .recommendation-row{display:grid;grid-template-columns:auto minmax(0,1.2fr) minmax(0,1fr) auto;gap:4px 12px;align-items:center;padding:12px 18px;border-top:1px solid var(--line);color:var(--text);font-size:14px}

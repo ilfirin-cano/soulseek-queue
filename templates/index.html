@@ -13,7 +13,7 @@
     <div class="brand"><span class="logo" aria-hidden="true">♫</span><h1>Треклист <span>→</span> slskd</h1></div>
     <div class="top-actions">
       <span class="connection" id="connection" role="status">Подключение…</span>
-      <span class="version-label">v0.08</span>
+      <span class="version-label">v0.09</span>
       <button class="icon-button" id="settings-open" aria-label="Настройки" aria-expanded="false" aria-controls="settings-panel" title="Настройки">⚙</button>
     </div>
   </header>
@@ -66,9 +66,9 @@
     <form class="card recommendation-controls" id="wave-form">
       <div class="lastfm-query-grid">
         <label>Что подбирать<select id="wave-level">
-          <option value="known">Известное — быстрее находится</option>
+          <option value="known">Известное — главные песни</option>
           <option value="mixed">Вперемешку</option>
-          <option value="rare">Редкое</option>
+          <option value="rare">Редкое — забытые песни</option>
         </select></label>
         <label>Источник<select id="wave-source">
           <option value="auto">Авто: Яндекс, затем остальные</option>
@@ -90,7 +90,8 @@
         <button class="text-button" type="button" id="wave-clear" hidden>Удалить загруженную историю</button>
         <input type="file" id="wave-file" accept=".csv,.json,.jsonl,.txt,.tsv" aria-label="Файл истории" hidden>
       </div>
-      <p class="form-note">Подойдёт выгрузка Last.fm (CSV), ListenBrainz (JSON) или текст «Исполнитель - Название». <span id="wave-navidrome"></span></p>
+      <p class="form-note">Подойдёт выгрузка Last.fm (CSV), ListenBrainz (JSON) или текст «Исполнитель - Название». </p>
+      <p class="form-note"><span id="wave-navidrome"></span> <button class="text-button" type="button" id="wave-navidrome-open"></button></p>
     </details>
     <div id="wave-block" hidden>
       <div class="section-head recommendation-head">
@@ -104,7 +105,16 @@
       <p class="form-note">«Только найти» ищет файлы в Soulseek, но ничего не скачивает. Найденное потом можно скачать одной кнопкой в плейлисте «Моя волна».</p>
     </div>
     <div id="wave-message" class="empty" role="status">Нажмите «Подобрать треки». Список сначала появится здесь, без поиска и скачивания.</div>
+    <div id="wave-progress" class="card wave-progress" hidden>
+      <strong id="wave-stage"></strong>
+      <ul id="wave-counts"></ul>
+      <ul id="wave-active"></ul>
+    </div>
     <p id="wave-sources" class="form-note"></p>
+    <details id="wave-log" class="card lastfm-config" hidden>
+      <summary></summary>
+      <ol></ol>
+    </details>
   </section>
 
   <section id="playlists-view" role="tabpanel" aria-labelledby="tab-playlists" hidden>
@@ -195,6 +205,16 @@
     <label>Сколько ждать очереди у пира, сек<input name="download_stall_seconds" type="number" min="1" max="86400" required><small>Затем приложение ищет другой источник. Меньше — быстрее, больше — выше шанс дождаться лучшего файла.</small></label>
     <label>Сколько раз менять источник<input name="download_max_retries" type="number" min="1" max="5" required></label>
     <button class="primary full">Сохранить настройки</button>
+  </form>
+  <form id="navidrome-form">
+    <h3>Navidrome</h3>
+    <p class="form-note" id="navidrome-state"></p>
+    <label>Адрес<input name="url" placeholder="http://navidrome:4533" required></label>
+    <label>Имя пользователя<input name="username" autocomplete="off" required></label>
+    <label>Пароль<input name="password" type="password" autocomplete="new-password"></label>
+    <p class="form-note">Нужен «Волне», чтобы учитывать прослушивания, и плейлистам, чтобы Navidrome сразу видел новые треки.</p>
+    <button class="primary full">Проверить и подключить</button>
+    <button class="text-button" type="button" id="navidrome-forget" hidden>Удалить подключение</button>
   </form>
 </aside>
 </div>

@@ -1,9 +1,10 @@
-"""HTTP API «Волны»."""
+"""HTTP API «Волны» и подключения к Navidrome."""
 import logging
 
 from flask import Blueprint, jsonify
 
 from . import navidrome, wave
+from .db import save_settings, settings
 from .routes_queue import json_body
 
 bp = Blueprint("wave", __name__)
@@ -49,9 +50,52 @@ def recommendations():
     """Только подобрать список: поиск в Soulseek и скачивание запускаются отдельно."""
     body = json_body()
     try:
-        return jsonify(wave.recommend(body.get("limit", 25), str(body.get("level", "known")), str(body.get("source", "auto"))))
+        return jsonify(wave.recommend(body.get("limit", 25), str(body.get("level", "known")), str(body.get("source", "auto")),
+                                      str(body.get("job") or "")[:64]))
     except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
     except Exception:
         log.exception("Wave failed")
         return jsonify(error="Не удалось подобрать треки. Подробности — в журнале приложения."), 500
+
+
+@bp.get("/api/wave/progress/<job_id>")
+def wave_progress(job_id):
+    """Чем занят подбор прямо сейчас. Пустой ответ — ещё не начался или уже забыт."""
+    return jsonify(wave.progress(job_id) or {})
+
+
+@bp.get("/api/navidrome")
+def get_navidrome():
+    url, username, password = navidrome.connection()
+    return jsonify(url=url, username=username, password_set=bool(password), connected=navidrome.configured(),
+                   saved=bool(settings()["navidrome_url"]))
+
+
+@bp.put("/api/navidrome")
+def put_navidrome():
+    """Проверить подключение и сохранить его, только если Navidrome принял вход."""
+    body = json_body()
+    url, username = str(body.get("url") or "").strip().rstrip("/"), str(body.get("username") or "").strip()
+    password, current = str(body.get("password") or ""), navidrome.connection()
+    if not url.startswith(("http://", "https://")):
+        return jsonify(error="Укажите адрес Navidrome с http:// или https://"), 400
+    # Сохранённый пароль не отправляем на новый адрес.
+    if not password and (url, username) == current[:2]:
+        password = current[2]
+    if not username or not password:
+        return jsonify(error="Укажите имя пользователя и пароль Navidrome."), 400
+    try:
+        navidrome.navidrome_call("ping", wait_seconds=6, access=(url, username, password))
+    except RuntimeError as exc:
+        return jsonify(error=f"{exc}. Подключение не сохранено."), 400
+    save_settings({"navidrome_url": url, "navidrome_username": username, "navidrome_password": password})
+    wave.forget_navidrome()
+    return jsonify(ok=True)
+
+
+@bp.delete("/api/navidrome")
+def delete_navidrome():
+    save_settings({"navidrome_url": "", "navidrome_username": "", "navidrome_password": ""})
+    wave.forget_navidrome()
+    return jsonify(connected=navidrome.configured())

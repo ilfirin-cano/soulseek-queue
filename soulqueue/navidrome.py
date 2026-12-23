@@ -1,4 +1,4 @@
-"""Обновление библиотеки Navidrome."""
+"""Подключение к Navidrome и обновление его библиотеки."""
 import hashlib
 import logging
 import time
@@ -8,12 +8,21 @@ import requests
 
 from . import state
 from .config import NAVIDROME_PASSWORD, NAVIDROME_URL, NAVIDROME_USERNAME
+from .db import settings
 
 log = logging.getLogger("soulqueue")
 
 
+def connection():
+    """Адрес, имя и пароль: сохранённые в интерфейсе либо из переменных окружения."""
+    cfg = settings()
+    if cfg["navidrome_url"]:
+        return cfg["navidrome_url"], cfg["navidrome_username"], cfg["navidrome_password"]
+    return NAVIDROME_URL, NAVIDROME_USERNAME, NAVIDROME_PASSWORD
+
+
 def configured():
-    return bool(NAVIDROME_URL and NAVIDROME_USERNAME and NAVIDROME_PASSWORD)
+    return all(connection())
 
 
 def request_scan():
@@ -21,19 +30,32 @@ def request_scan():
         state.navidrome_scan_event.set()
 
 
-def navidrome_call(method, **params):
+def navidrome_call(method, wait_seconds=15, access=None, **params):
+    url, username, password = access or connection()
     salt = uuid.uuid4().hex
-    token = hashlib.md5((NAVIDROME_PASSWORD + salt).encode("utf-8")).hexdigest()
-    response = requests.get(
-        f"{NAVIDROME_URL}/rest/{method}.view",
-        params={"u": NAVIDROME_USERNAME, "t": token, "s": salt,
-                "v": "1.16.1", "c": "soulseek-queue", "f": "json", **params},
-        timeout=15,
-    )
-    response.raise_for_status()
-    payload = response.json().get("subsonic-response", {})
+    token = hashlib.md5((password + salt).encode("utf-8")).hexdigest()
+    try:
+        response = requests.get(
+            f"{url}/rest/{method}.view",
+            params={"u": username, "t": token, "s": salt,
+                    "v": "1.16.1", "c": "soulseek-queue", "f": "json", **params},
+            timeout=wait_seconds,
+        )
+        response.raise_for_status()
+        payload = response.json().get("subsonic-response", {})
+    except requests.Timeout as exc:
+        raise RuntimeError("Navidrome не отвечает") from exc
+    except requests.HTTPError as exc:
+        raise RuntimeError(f"Navidrome ответил ошибкой HTTP {exc.response.status_code}") from exc
+    except requests.ConnectionError as exc:
+        raise RuntimeError("Нет соединения с Navidrome") from exc
+    except (requests.RequestException, ValueError, AttributeError) as exc:
+        # Текст исходной ошибки не показываем: в нём бывает адрес с данными входа.
+        raise RuntimeError("По этому адресу отвечает не Navidrome") from exc
     if payload.get("status") != "ok":
         error = payload.get("error", {})
+        if error.get("code") == 40:
+            raise RuntimeError("Navidrome не принял имя или пароль")
         raise RuntimeError(f"Navidrome {method}: {error.get('message', payload.get('status', 'unknown error'))}")
     return payload
 
