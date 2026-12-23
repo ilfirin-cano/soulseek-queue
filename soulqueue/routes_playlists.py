@@ -7,7 +7,8 @@ from flask import Blueprint, jsonify, send_file
 
 from . import playlists
 from .config import RECENT_PLAYLIST_ID, RECENT_PLAYLIST_NAME
-from .downloads import retry_track
+from .db import connect
+from .downloads import retry_track, schedule_download
 from .lastfm import lastfm_recommendations
 from .routes_queue import json_body
 
@@ -93,6 +94,15 @@ def queue_missing(playlist_id):
                   if item["download_status"] in ("not_found", "error", "download_error"))
     result = playlists.queue_recommendations(missing)
     return jsonify({**result, "retried": retried, "skipped": result["skipped"] - retried})
+
+
+@bp.post("/api/playlists/<playlist_id>/download-found")
+def download_found(playlist_id):
+    """Скачать найденные файлы из текущего списка плейлиста."""
+    with connect() as db:
+        rows = db.execute("""SELECT t.id FROM recommendation_items ri JOIN tracks t ON t.id=ri.track_id
+            WHERE ri.playlist_id=? AND t.status='found' ORDER BY ri.position""", (playlist_id,)).fetchall()
+    return jsonify(queued=sum(schedule_download(row["id"]) for row in rows))
 
 
 @bp.get("/api/playlists/<playlist_id>/download")

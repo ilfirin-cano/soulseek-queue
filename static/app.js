@@ -114,6 +114,7 @@ function openTab(name) {
     $(`#${tab.dataset.tab}-view`).hidden = !selected;
   }
   if (name === 'lastfm') loadLastfmConfig();
+  if (name === 'wave') act(null, loadWaveConfig);
   if (name === 'playlists') showPlaylists();
   if (name === 'queue') refresh();
 }
@@ -400,13 +401,15 @@ async function openPlaylist(id) {
   const playlist = await api(`/api/playlists/${encodeURIComponent(id)}`);
   if (openedPlaylist !== id) return;
   const missing = playlist.items.filter(item => ['recommended', 'not_found', 'error', 'download_error'].includes(item.state)).length;
+  const found = playlist.items.filter(item => item.state === 'found').length;
   const row = (name, info, state) => `<div class="row"><div><div class="row-title">${esc(name)}</div>${info ? `<div class="row-file">${esc(info)}</div>` : ''}</div><span class="badge ${BADGES[state] || ''}">${esc(LABELS[state] || state)}</span></div>`;
   /* Треки прошлых версий плейлиста остаются в M3U, хотя в текущем списке рекомендаций их уже нет. */
   const listed = new Set(playlist.items.map(item => item.downloaded_path));
   const earlier = playlist.downloaded_items.filter(item => !listed.has(item.path));
   const html = `<div class="section-head playlist-head"><div><button class="text-button" data-playlist-action="back">← Все плейлисты</button><h2>${esc(playlist.name)}</h2>
     <p>Скачано: ${playlist.downloaded_items.length} · в списке: ${playlist.items.length}</p></div><div class="queue-actions">
-    ${missing ? `<button class="primary" data-playlist-action="queue">Скачать недостающие · ${missing}</button>` : ''}
+    ${found ? `<button class="primary" data-playlist-action="download">Скачать найденное · ${found}</button>` : ''}
+    ${missing ? `<button class="${found ? 'secondary' : 'primary'}" data-playlist-action="queue">Скачать недостающие · ${missing}</button>` : ''}
     <a class="secondary" href="/api/playlists/${encodeURIComponent(id)}/download">Файл M3U</a>
     <button class="danger" data-playlist-action="delete">Удалить</button></div></div>
     <div class="card">${playlist.items.map(item => row([item.artist, item.title].filter(Boolean).join(' — '), item.source, item.state)).join('')}
@@ -422,6 +425,11 @@ $('#playlist-detail').onclick = event => {
   act(button, async () => {
     const path = `/api/playlists/${encodeURIComponent(id)}`;
     if (button.dataset.playlistAction === 'back') return showPlaylists();
+    if (button.dataset.playlistAction === 'download') {
+      const result = await api(`${path}/download-found`, {method: 'POST'});
+      toast(`Передано на скачивание: ${result.queued}`);
+      return openPlaylist(id);
+    }
     if (button.dataset.playlistAction === 'queue') {
       const result = await api(`${path}/queue`, {method: 'POST'});
       toast(`Отправлено на поиск: ${tracksWord(result.added + result.retried)}`);
@@ -433,6 +441,99 @@ $('#playlist-detail').onclick = event => {
     showPlaylists();
   });
 };
+
+/* Волна */
+let wave = [], wavePlaylist = {}, waveArtistsSaved = null;
+async function loadWaveConfig() {
+  const config = await api('/api/wave/config');
+  wavePlaylist = {playlist_id: config.playlist_id, name: config.playlist_name, mode: 'wave'};
+  const field = $('#wave-artists'), saved = config.artists.join('\n');
+  /* Несохранённые правки не затираем. */
+  if (waveArtistsSaved === null || field.value === waveArtistsSaved) field.value = saved;
+  waveArtistsSaved = saved;
+  $('#wave-config-state').textContent = [plural(config.artists.length, 'исполнитель', 'исполнителя', 'исполнителей'),
+    config.history ? `в истории ${tracksWord(config.history)}` : 'история не загружена'].join(', ');
+  $('#wave-clear').hidden = !config.history;
+  $('#wave-navidrome').textContent = config.navidrome
+    ? 'Недавние, частые и любимые песни из Navidrome учитываются сами.' : 'Navidrome не настроен, его прослушивания не учитываются.';
+}
+function waveMessage(text) {
+  $('#wave-block').hidden = Boolean(text);
+  $('#wave-message').hidden = !text;
+  $('#wave-message').textContent = text;
+}
+$('#wave-save').onclick = event => act(event.currentTarget, async () => {
+  const names = $('#wave-artists').value.split('\n').map(name => name.trim()).filter(Boolean);
+  const {artists} = await api('/api/wave/config', {method: 'PUT', body: {artists: names}});
+  $('#wave-artists').value = waveArtistsSaved = artists.join('\n');
+  toast('Список исполнителей сохранён');
+  await loadWaveConfig();
+});
+$('#wave-import').onclick = () => $('#wave-file').click();
+$('#wave-file').onchange = event => {
+  const file = event.target.files[0];
+  if (file) act($('#wave-import'), async () => {
+    const text = await file.text();
+    event.target.value = '';
+    const {history} = await api('/api/wave/history', {method: 'POST', body: {text}});
+    toast(`История загружена: ${tracksWord(history)}`);
+    await loadWaveConfig();
+  });
+};
+$('#wave-clear').onclick = event => {
+  const button = event.currentTarget;
+  act(button, async () => {
+    if (!await ask({title: 'Удалить загруженную историю?', text: 'Волна будет строиться по списку исполнителей и Navidrome.', ok: 'Удалить', danger: true})) return;
+    await api('/api/wave/history', {method: 'DELETE'});
+    await loadWaveConfig();
+  });
+};
+$('#wave-form').onsubmit = event => {
+  event.preventDefault();
+  waveMessage('Подбираю похожие треки…');
+  $('#wave-sources').textContent = '';
+  act($('#wave-load'), async () => {
+    let result;
+    try {
+      result = await api('/api/wave/recommendations', {method: 'POST', body: {
+        limit: $('#wave-limit').value, level: $('#wave-level').value, source: $('#wave-source').value}});
+    } catch (error) {
+      return waveMessage(error.message);
+    }
+    wave = result.items;
+    $('#wave-sources').textContent = [
+      ...result.sources.map(source => source.tracks ? `${source.name}: ${tracksWord(source.tracks)}${source.error ? ', были сбои' : ''}` : source.error),
+      ...result.notes].join(' · ');
+    if (!wave.length) return waveMessage('Источники не дали новых треков. Попробуйте другой источник или добавьте исполнителей.');
+    $('#wave-results').innerHTML = wave.map((item, index) => `<label class="recommendation-row"><input type="checkbox" data-index="${index}" checked>
+      <span>${esc(`${item.artist} — ${item.title}`)}</span><span class="recommendation-source">${esc(item.source)}</span>
+      ${/^https?:/.test(item.url || '') ? `<a href="${esc(item.url)}" target="_blank" rel="noopener">Слушать ↗</a>` : ''}</label>`).join('');
+    waveSelectionChanged();
+    waveMessage('');
+  });
+};
+const waveBoxes = () => [...document.querySelectorAll('#wave-results input')];
+const selectedWave = () => waveBoxes().filter(box => box.checked).map(box => wave[box.dataset.index]);
+function waveSelectionChanged() {
+  const count = selectedWave().length, all = $('#wave-all');
+  $('#wave-caption').textContent = `Выбрано ${count} из ${wave.length}`;
+  all.checked = count === wave.length;
+  all.indeterminate = count > 0 && !all.checked;
+  $('#wave-find').disabled = $('#wave-download').disabled = !count;
+}
+$('#wave-results').onchange = waveSelectionChanged;
+$('#wave-all').onchange = event => {
+  waveBoxes().forEach(box => { box.checked = event.target.checked; });
+  waveSelectionChanged();
+};
+const sendWave = download => event => act(event.currentTarget, async () => {
+  const {queue} = await api('/api/playlists', {method: 'POST', body: {...wavePlaylist, items: selectedWave(), queue: true, download}});
+  toast(`${download ? 'Ищу и скачиваю' : 'Ищу без скачивания'}: ${tracksWord(queue.added)}`);
+  openTab('playlists');
+  await openPlaylist(wavePlaylist.playlist_id);
+});
+$('#wave-find').onclick = sendWave(false);
+$('#wave-download').onclick = sendWave(true);
 
 /* Last.fm */
 const lastfmForm = $('#lastfm-form');

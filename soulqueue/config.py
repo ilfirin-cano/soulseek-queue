@@ -21,6 +21,11 @@ DEFAULTS = {
     "lastfm_username": os.environ.get("LASTFM_USERNAME", ""),
     "lastfm_session_key": "",
     "lastfm_auth_token": "",
+    # Отправные точки «Волны», по одному исполнителю на строку; список меняется в интерфейсе.
+    "wave_artists": "\n".join((
+        "Ария", "Пилот", "Екатерина Яшникова", "Мастер", "Чёрный Обелиск", "Чайф", "Наутилус Помпилиус", "Мельница",
+        "Король и Шут", "Йорш", "ZZ Top", "Within Temptation", "Teräsbetoni", "Scorpions", "Twisted Sister", "Queen",
+        "Nightwish", "Manntra", "Manowar")),
 }
 MAX_STALL_SECONDS = 86400
 AUDIO_EXTS = {".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wav", ".aiff", ".wma"}

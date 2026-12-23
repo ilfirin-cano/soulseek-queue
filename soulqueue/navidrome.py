@@ -12,18 +12,22 @@ from .config import NAVIDROME_PASSWORD, NAVIDROME_URL, NAVIDROME_USERNAME
 log = logging.getLogger("soulqueue")
 
 
+def configured():
+    return bool(NAVIDROME_URL and NAVIDROME_USERNAME and NAVIDROME_PASSWORD)
+
+
 def request_scan():
-    if NAVIDROME_URL and NAVIDROME_USERNAME and NAVIDROME_PASSWORD:
+    if configured():
         state.navidrome_scan_event.set()
 
 
-def navidrome_call(method):
+def navidrome_call(method, **params):
     salt = uuid.uuid4().hex
     token = hashlib.md5((NAVIDROME_PASSWORD + salt).encode("utf-8")).hexdigest()
     response = requests.get(
         f"{NAVIDROME_URL}/rest/{method}.view",
         params={"u": NAVIDROME_USERNAME, "t": token, "s": salt,
-                "v": "1.16.1", "c": "soulseek-queue", "f": "json"},
+                "v": "1.16.1", "c": "soulseek-queue", "f": "json", **params},
         timeout=15,
     )
     response.raise_for_status()

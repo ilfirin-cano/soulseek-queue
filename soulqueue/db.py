@@ -72,6 +72,10 @@ def init_db():
             created REAL NOT NULL, UNIQUE(playlist_id,path),
             FOREIGN KEY(playlist_id) REFERENCES recommendation_playlists(id),
             FOREIGN KEY(track_id) REFERENCES tracks(id))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS wave_history (
+            key TEXT PRIMARY KEY, artist TEXT NOT NULL, title TEXT NOT NULL,
+            plays INTEGER NOT NULL, last_played REAL NOT NULL)""")
+        db.execute("CREATE TABLE IF NOT EXISTS wave_shown (key TEXT PRIMARY KEY, shown REAL NOT NULL)")
         existing = {row["name"] for row in db.execute("PRAGMA table_info(tracks)")}
         for name, definition in ADDED_COLUMNS.items():
             if name not in existing:
