@@ -13,7 +13,6 @@ from soulqueue.db import connect
 def clean(monkeypatch):
     for store in (sources.cache, wave.down, wave.failures):
         store.clear()
-    sources.unsaved.clear()
     wave.forget_navidrome()
     monkeypatch.setattr(wave, "start_warm_up", lambda *args: None)
 
@@ -27,7 +26,7 @@ def answers(monkeypatch):
     """Подменить источники: имя -> список треков или исключение. Запоминает обращения."""
     table, calls = {}, []
 
-    def similar(source, artist, title):
+    def similar(source, artist, title, pick):
         calls.append(source)
         value = table.get(source, [])
         if isinstance(value, Exception):
@@ -110,7 +109,7 @@ def test_no_more_than_two_songs_per_artist(client, answers):
 
 @pytest.mark.parametrize("level,first", [("known", "Известная"), ("rare", "Редкая")])
 def test_level_prefers_popularity(level, first):
-    merged = wave.rank([(("Ария", ""), "deezer", [song("Известная", "Песня", 1), song("Редкая", "Песня", 0)])], level)
+    merged = wave.rank([(("Ария", ""), {"deezer": [song("Известная", "Песня", 1), song("Редкая", "Песня", 0)]})], level)
     assert max(merged.values(), key=lambda item: item["score"])["artist"] == first
 
 
@@ -206,7 +205,7 @@ def test_yandex_answers_are_parsed(monkeypatch):
         response._content = json.dumps({"result": replies[url.split("yandex.net")[1]]}).encode()
         return response
     monkeypatch.setattr(sources.http, "get", get)
-    found = sources.yandex_similar("Crash Test", "Ария")
+    found = sources.yandex_similar("Crash Test", "Ария", lambda items: items[0])
     assert [(item["artist"], item["title"]) for item in found] == [("Чёрный Обелиск", "Человек")]
 
 
@@ -217,7 +216,7 @@ def test_blocked_country_is_explained(monkeypatch):
         return response
     monkeypatch.setattr(sources.http, "get", get)
     with pytest.raises(sources.SourceError, match="в стране") as error:
-        sources.yandex_similar("Ария", "")
+        sources.yandex_similar("Ария", "", lambda items: items[0])
     assert error.value.refused
 
 
@@ -275,21 +274,19 @@ def test_deezer_takes_popular_songs_of_nearest_artists(monkeypatch, client):
         name = f"Группа {int(url.split('/')[-2]) - 100}"
         return {"data": [{"title": f"Песня {n}", "artist": {"name": name}, "link": "", "rank": 99 - n} for n in range(15)]}
     asked = reply(monkeypatch, answer)
-    found = sources.similar("deezer", "Ария", "")
+    found = sources.similar("deezer", "Ария", "", None)
     assert [item["artist"] for item in found[:8]] == [f"Группа {n}" for n in range(8)]
     assert len(found) == 32 and {item["popularity"] for item in found} == {99, 98, 97, 96}
     assert len(asked) == 10
-    sources.save_cache()
-    sources.cache.clear()
-    assert sources.similar("deezer", "Ария", "") == found
-    assert len(asked) == 10  # Кэш пережил перезапуск.
+    assert sources.similar("deezer", "Ария", "", None) == found
+    assert len(asked) == 10  # Второй раз — из памяти.
 
 
 def test_slow_reserve_is_skipped(client, monkeypatch):
     release = threading.Event()
     monkeypatch.setattr(wave, "RESERVE_WAIT", .3)
 
-    def similar(source, artist, title):
+    def similar(source, artist, title, pick):
         if source == "youtube":
             release.wait(5)
             return []
@@ -319,7 +316,7 @@ def test_history_share_is_adjustable(client, answers):
 def test_progress_tells_what_is_happening(client, monkeypatch):
     seen = []
 
-    def similar(source, artist, title):
+    def similar(source, artist, title, pick):
         sources.say("ищу исполнителя")
         seen.append(wave.progress("abc"))
         return [song(artist + "!", "Песня")]
@@ -331,19 +328,30 @@ def test_progress_tells_what_is_happening(client, monkeypatch):
     assert client.get("/api/wave/progress/abc").get_json()["active"] == []
 
 
-def test_warm_up_yields_to_new_wave(client, monkeypatch):
+def test_warm_up_yields_to_new_wave(monkeypatch):
     steps = []
-
-    def warm(source, artist):
-        for _ in range(3):
-            steps.append(artist)
-            yield
-    monkeypatch.setattr(sources, "warm", warm)
-    wave.warm_up(["deezer"], ["Ария"])
-    assert len(steps) == 3
+    monkeypatch.setattr(sources, "deezer_artist", lambda artist: {"id": 1})
+    monkeypatch.setattr(sources, "deezer_get", lambda path, **params: [{"id": n} for n in range(20)])
+    monkeypatch.setattr(sources, "deezer_top", steps.append)
+    wave.warm_up(["Ария"])
+    assert len(steps) == 9
     monkeypatch.setitem(wave.active, "waves", 1)
-    wave.warm_up(["deezer"], ["Ария", "Queen"])
-    assert len(steps) == 4 and not wave.warming.locked()
+    wave.warm_up(["Ария", "Queen"])
+    assert len(steps) == 9 and not wave.warming.locked()
+
+
+def test_upgrade_restores_first_wave(client):
+    from soulqueue.db import init_db, settings
+    with connect() as db:
+        db.execute("INSERT INTO wave_shown VALUES('x',1)")
+        db.execute("PRAGMA user_version=2")
+    init_db()
+    with connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM wave_shown").fetchone()[0] == 0
+    assert settings()["wave_history_seeds"] == "0"
+    client.put("/api/wave/config", json={"history_seeds": 6})
+    init_db()
+    assert settings()["wave_history_seeds"] == "6"  # Повторный запуск выбор не меняет.
 
 
 def test_navidrome_connection(client, monkeypatch):

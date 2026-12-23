@@ -6,7 +6,7 @@ import time
 from . import config
 from .config import DEFAULTS, RUNNING_SEARCHES, sql_list
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def connect():
@@ -76,7 +76,6 @@ def init_db():
             key TEXT PRIMARY KEY, artist TEXT NOT NULL, title TEXT NOT NULL,
             plays INTEGER NOT NULL, last_played REAL NOT NULL)""")
         db.execute("CREATE TABLE IF NOT EXISTS wave_shown (key TEXT PRIMARY KEY, shown REAL NOT NULL)")
-        db.execute("CREATE TABLE IF NOT EXISTS wave_cache (key TEXT PRIMARY KEY, at REAL NOT NULL, value TEXT NOT NULL)")
         existing = {row["name"] for row in db.execute("PRAGMA table_info(tracks)")}
         for name, definition in ADDED_COLUMNS.items():
             if name not in existing:
@@ -94,6 +93,8 @@ def init_db():
         if version == 1:
             # Выпуск 0.06 заменил ожидание пира с 5 на 600 секунд; возвращаем прежнее значение.
             db.execute("UPDATE settings SET value='5' WHERE key='download_stall_seconds' AND value='600'")
+        if version in (1, 2):
+            _restore_first_wave(db)
         if version < SCHEMA_VERSION:
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         _recover_interrupted(db)
@@ -113,6 +114,15 @@ def _migrate_to_1(db):
         WHERE status='downloaded' AND download_state IS NULL AND COALESCE(local_path,'')=''""")
     db.execute("""UPDATE recommendation_items SET track_id=NULL
         WHERE track_id IS NOT NULL AND track_id NOT IN (SELECT id FROM tracks)""")
+
+
+def _restore_first_wave(db):
+    """Вернуть «Волну» к условиям выпуска 0.08: подбор по списку исполнителей, без памяти о показанном."""
+    db.execute("DROP TABLE IF EXISTS wave_cache")
+    db.execute("DELETE FROM wave_shown")
+    imported = db.execute("SELECT COUNT(*) FROM wave_history").fetchone()[0]
+    if not imported and not (config.NAVIDROME_URL and config.NAVIDROME_USERNAME and config.NAVIDROME_PASSWORD):
+        db.execute("UPDATE settings SET value='0' WHERE key='wave_history_seeds' AND value='6'")
 
 
 def _recover_interrupted(db):
