@@ -9,7 +9,6 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
-from math import ceil
 
 from . import navidrome, wave_sources
 from .db import connect, save_settings, settings
@@ -20,14 +19,11 @@ PLAYLIST_ID = "my_wave"
 PLAYLIST_NAME = "Моя волна"
 RESERVES = ("deezer", "listenbrainz", "youtube")
 LEVELS = ("known", "mixed", "rare")
-SEEDS = 8 
-ENOUGH = 6          # столько вариантов на одну отправную точку достаточно, чтобы не спрашивать запасные источники
+SEEDS = 10
+ENOUGH = 8          # столько вариантов на одну отправную точку достаточно, чтобы не спрашивать запасные источники
 PER_ARTIST = 2
-# Скорость важнее полноты: как только вариантов хватает, медленные источники не ждём.
-HEDGE = 2           # Яндекс молчит дольше — параллельно спрашиваем остальных
-GRACE = 1.5         # сколько ещё подождать разнообразия, когда список уже набирается
-DEADLINE = 12
-CHECK_WAIT = 3
+DEADLINE = 25
+RESERVE_WAIT = 8    # медленный запасной источник пропускается
 MAX_FAILURES = 4      # столько сбоев подряд отключают источник на DOWN_SECONDS
 SHOWN_DAYS = 30
 MAX_ARTISTS = 300
@@ -216,7 +212,11 @@ def _read_navidrome():
 
 # Подбор
 
-def choose_seeds(history, names, count=SEEDS):
+def history_seeds():
+    return max(0, min(SEEDS, int(settings()["wave_history_seeds"])))
+
+
+def choose_seeds(history, names, from_history=6, count=SEEDS):
     """Отправные точки: любимое, недавнее и случайное из истории, остальное — исполнители из списка."""
     chosen, used = [], set()
 
@@ -225,8 +225,8 @@ def choose_seeds(history, names, count=SEEDS):
             used.add(norm(artist))
             chosen.append((artist, title))
 
-    if history:
-        wanted = count if not names else round(count * .6)
+    if history and from_history:
+        wanted = from_history if names else count
         best = sorted(history, key=lambda row: -row[2])[:100]
         recent = sorted(history, key=lambda row: -row[3])[:100]
         pools = [random.sample(rows, len(rows)) for rows in (best, recent, history[:5000])]
@@ -279,7 +279,7 @@ class Job:
             self.note(f"{reason} (запрос по «{label(seed)}»)")
         return []
 
-    def ask(self, source, seed, level, near):
+    def ask(self, source, seed):
         with down_lock:
             until, reason = down.get(source, (0, None))
         if until > time.time():
@@ -295,7 +295,7 @@ class Job:
         with self.lock:
             self.rows[source]["asked"] += 1
         try:
-            found = wave_sources.similar(source, *seed, level, near)
+            found = wave_sources.similar(source, *seed)
         except SourceError as exc:
             log.warning("Wave source failed: %s", exc)
             with down_lock:
@@ -340,62 +340,53 @@ def progress(key):
     return job.snapshot() if job else None
 
 
-def gather(seeds, source, level, limit, job, pool, ready):
-    """Опросить источники. ready(results) говорит, сколько пригодных треков уже набралось."""
-    near = max(3, ceil(limit / SEEDS))
-    answers, results, state = queue.Queue(), [], {"pending": 0}
-    silent, reserved, useful, enough_at = set(seeds), set(), set(), None
+def gather(seeds, source, job, pool):
+    """Опросить источники. В режиме auto запасные нужны отправной точке, только если Яндекс дал мало."""
+    answers, results, pending = queue.Queue(), [], {}
 
-    def launch(name, seed):
-        state["pending"] += 1
-        pool.submit(lambda: answers.put((name, seed, job.ask(name, seed, level, near if name in ("yandex", "deezer") or name == source else 2))))
+    def launch(name, seed, seconds):
+        pending[name, seed] = time.monotonic() + seconds
+        pool.submit(lambda: answers.put((name, seed, job.ask(name, seed))))
 
-    def reserves(seed):
-        if source == "auto" and seed not in reserved:
-            reserved.add(seed)
-            for name in RESERVES:
-                launch(name, seed)
-
+    finish = time.monotonic() + DEADLINE
     for seed in seeds:
-        launch("yandex" if source == "auto" else source, seed)
-    while state["pending"]:
-        now = job.seconds()
-        if now > (DEADLINE if results and useful else DEADLINE * 2):
-            job.note("Дальше не жду: источники отвечают слишком долго")
-            break
-        if enough_at is not None and now - enough_at >= GRACE:
-            job.note("Вариантов достаточно, остальные ответы не жду")
-            break
-        if now > HEDGE:
-            for seed in silent:
-                reserves(seed)
+        launch("yandex" if source == "auto" else source, seed, DEADLINE)
+    while pending:
+        now = time.monotonic()
+        late = [key for key, until in pending.items() if now > min(until, finish)]
+        if late:
+            job.note("Дальше не жду: " + ", ".join(sorted({NAMES[name] for name, _ in late})))
+            for key in late:
+                del pending[key]
+            continue
         try:
             name, seed, found = answers.get(timeout=.1)
         except queue.Empty:
             continue
-        state["pending"] -= 1
-        silent.discard(seed)
+        if not pending.pop((name, seed), None):
+            continue
         results.append((seed, name, found))
-        if found:
-            useful.add(seed)
-        if name == "yandex" and len(found) < ENOUGH:
-            reserves(seed)
-        if enough_at is None and len(useful) >= len(seeds) * .7 and ready(results) >= limit * 1.3:
-            enough_at = job.seconds()
+        if source == "auto" and name == "yandex" and len(found) < ENOUGH:
+            for reserve in RESERVES:
+                launch(reserve, seed, RESERVE_WAIT)
     return results
 
 
 def rank(results, level):
     """Объединить ответы: выше треки, которые советуют несколько источников или отправных точек."""
+    popularity = {}
+    for _, source, items in results:
+        popularity.setdefault(source, set()).update(item["popularity"] for item in items if item["popularity"] is not None)
+    # Известность трека сравнивается со всеми ответами того же источника.
+    places = {source: {value: index / max(1, len(values) - 1) for index, value in enumerate(sorted(values))}
+              for source, values in popularity.items()}
     merged = {}
     for seed, source, items in results:
         for index, item in enumerate(items):
             score = 1 / (1 + index / 10)
-            # place — место среди песен своего исполнителя. Известность группы (fame) важна только для «Известного».
-            if level == "known":
-                score *= (.3 + 1.4 * (.7 if item["place"] is None else item["place"])) * (.3 + 1.4 * item.get("fame", .6))
-            elif level == "rare":
-                score *= .2 if item["place"] is None else 1.7 - 1.4 * item["place"]
+            place = places[source].get(item["popularity"], .5)
+            if level != "mixed":
+                score *= .3 + 1.4 * (place if level == "known" else 1 - place)
             entry = merged.setdefault(track_key(item["artist"], item["title"]), {**item, "scores": [], "seeds": [], "sources": []})
             entry["scores"].append(score)
             entry["check"] = entry.get("check", False) and item.get("check", False)
@@ -407,17 +398,6 @@ def rank(results, level):
         scores = sorted(entry.pop("scores"), reverse=True)
         entry["score"] = (scores[0] + .3 * sum(scores[1:4])) * random.uniform(.8, 1.2)
     return merged
-
-
-def count_fresh(results, skip):
-    """Сколько разных свежих треков наберётся с учётом предела на исполнителя."""
-    songs = {}
-    for _, _, items in results:
-        for item in items:
-            key = track_key(item["artist"], item["title"])
-            if key not in skip and not item.get("check"):
-                songs.setdefault(norm(item["artist"]), set()).add(key)
-    return sum(min(PER_ARTIST, len(keys)) for keys in songs.values())
 
 
 def excluded_keys(history):
@@ -464,19 +444,29 @@ def select(merged, shown, limit):
     return chosen
 
 
-def verified(merged, limit, pool, job):
-    """Проверить по каталогу лучшие треки, известные только по роликам YouTube: там много случайного."""
-    doubtful = sorted((pair for pair in merged.items() if pair[1].get("check")), key=lambda pair: -pair[1]["score"])[:limit]
-    if not doubtful:
-        return merged
-    sure = {key: item for key, item in merged.items() if not item.get("check")}
-    job.begin(f"Сверяю ролики YouTube с каталогом Deezer: {len(doubtful)}")
-    tasks = {pool.submit(wave_sources.deezer_has, item["artist"], item["title"]): key for key, item in doubtful}
-    done, _ = wait(tasks, timeout=CHECK_WAIT)
-    answered = [task for task in done if not task.exception()]
-    if not answered:
-        return merged  # Каталог недоступен: лучше непроверенный список, чем пустой.
-    return {**sure, **{tasks[task]: merged[tasks[task]] for task in answered if task.result()}}
+def select_verified(merged, shown, limit, pool, job):
+    """Выбрать треки, сверив с каталогом известные только YouTube: там много случайных роликов.
+
+    Сверяются лишь попавшие в список; на место отсеянных выбираются следующие.
+    """
+    merged, finish, sure = dict(merged), time.monotonic() + RESERVE_WAIT, set()
+    while True:
+        chosen = select(merged, shown, limit)
+        doubtful = [(key, item) for key, item in chosen if item.get("check") and key not in sure]
+        if not doubtful:
+            return chosen
+        job.begin(f"Сверяю ролики YouTube с каталогом Deezer: {len(doubtful)}")
+        tasks = {pool.submit(wave_sources.deezer_has, item["artist"], item["title"]): key for key, item in doubtful}
+        done, _ = wait(tasks, timeout=max(0, finish - time.monotonic()))
+        good = {tasks[task] for task in done if not task.exception() and task.result()}
+        if not sure and not any(not task.exception() for task in done):
+            return chosen  # Каталог недоступен: лучше непроверенный список, чем пустой.
+        sure |= good
+        for key, _ in doubtful:
+            if key not in good:
+                del merged[key]
+        if time.monotonic() >= finish:
+            return select({key: item for key, item in merged.items() if not item.get("check") or key in sure}, shown, limit)
 
 
 active, active_lock, warming = {"waves": 0}, threading.Lock(), threading.Lock()
@@ -539,7 +529,7 @@ def _recommend(limit, level, source, job_id):
         log.warning("Could not read Navidrome history: %s", exc)
         notes.append(f"Историю Navidrome прочитать не удалось: {exc}")
         job.note(notes[-1])
-    seeds = choose_seeds(history, artists())
+    seeds = choose_seeds(history, artists(), history_seeds())
     if not seeds:
         raise ValueError("Добавьте любимых исполнителей или загрузите историю прослушиваний.")
     keys, shown = excluded_keys(history)
@@ -550,15 +540,13 @@ def _recommend(limit, level, source, job_id):
     job.begin("Спрашиваю источники о похожем")
     pool = ThreadPoolExecutor(SEEDS * len(NAMES))
     try:
-        skip = keys | set(shown)
-        results = gather(seeds, source, level, limit, job, pool, lambda rows: count_fresh(rows, skip))
+        results = gather(seeds, source, job, pool)
         ranked = rank(results, level)
         merged = {key: item for key, item in ranked.items() if key not in keys}
-        merged = verified(merged, limit, pool, job)
+        job.begin("Собираю список")
+        chosen = select_verified(merged, shown, limit, pool, job)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
-    job.begin("Собираю список")
-    chosen = select(merged, shown, limit)
     job.note(f"Разных вариантов {len(ranked)}, уже знакомых убрано {sum(key in keys for key in ranked)}, выбрано {len(chosen)}")
     now = time.time()
     with connect() as db:

@@ -16,11 +16,10 @@ def clean(monkeypatch):
     sources.unsaved.clear()
     wave.forget_navidrome()
     monkeypatch.setattr(wave, "start_warm_up", lambda *args: None)
-    monkeypatch.setattr(wave, "GRACE", 0)
 
 
-def song(artist, title, place=None, **extra):
-    return {"artist": artist, "title": title, "place": place, "url": "", **extra}
+def song(artist, title, popularity=None, **extra):
+    return {"artist": artist, "title": title, "popularity": popularity, "url": "", **extra}
 
 
 @pytest.fixture
@@ -28,7 +27,7 @@ def answers(monkeypatch):
     """Подменить источники: имя -> список треков или исключение. Запоминает обращения."""
     table, calls = {}, []
 
-    def similar(source, artist, title, level, near):
+    def similar(source, artist, title):
         calls.append(source)
         value = table.get(source, [])
         if isinstance(value, Exception):
@@ -159,7 +158,7 @@ def test_history_is_replaced_and_deleted(client):
 def test_seeds_mix_history_and_artists():
     history = [(f"Из истории {n}", "Песня", n, n) for n in range(50)]
     seeds = wave.choose_seeds(history, [f"Из списка {n}" for n in range(20)])
-    assert len(seeds) == wave.SEEDS and sum(title == "Песня" for _, title in seeds) == 5
+    assert len(seeds) == wave.SEEDS and sum(title == "Песня" for _, title in seeds) == 6
     assert len({artist for artist, _ in seeds}) == wave.SEEDS
 
 
@@ -207,7 +206,7 @@ def test_yandex_answers_are_parsed(monkeypatch):
         response._content = json.dumps({"result": replies[url.split("yandex.net")[1]]}).encode()
         return response
     monkeypatch.setattr(sources.http, "get", get)
-    found = sources.yandex_similar("Crash Test", "Ария", "known", 3)
+    found = sources.yandex_similar("Crash Test", "Ария")
     assert [(item["artist"], item["title"]) for item in found] == [("Чёрный Обелиск", "Человек")]
 
 
@@ -218,7 +217,7 @@ def test_blocked_country_is_explained(monkeypatch):
         return response
     monkeypatch.setattr(sources.http, "get", get)
     with pytest.raises(sources.SourceError, match="в стране") as error:
-        sources.yandex_similar("Ария", "", "known", 3)
+        sources.yandex_similar("Ария", "")
     assert error.value.refused
 
 
@@ -253,22 +252,6 @@ def test_navidrome_history(monkeypatch):
     assert songs["Штиль"][2] == 3 and abs(songs["Штиль"][3] - time.mktime((2025, 12, 31, 12, 0, 0, 0, 0, -1))) < 7200
 
 
-# Известность считается среди песен исполнителя, а не между исполнителями.
-
-def catalog(size=40):
-    return [{"artist": "Queen", "title": f"Песня {n}", "url": ""} for n in range(size)]
-
-
-def test_level_chooses_place_inside_catalog():
-    for _ in range(30):
-        assert all(item["place"] > .7 for item in sources.by_level(catalog(), "known"))
-        assert all(item["place"] <= .5 for item in sources.by_level(catalog(), "rare"))
-        spread = sorted(item["place"] for item in sources.by_level(catalog(), "mixed"))
-        assert spread[0] < .3 and spread[-1] > .7
-    assert len(sources.by_level(catalog(2), "rare")) == 2
-    assert sources.by_level([], "rare") == []
-
-
 def reply(monkeypatch, answer):
     """Подменить сеть: answer(url, params) возвращает разобранный JSON. Запоминает адреса."""
     asked = []
@@ -283,43 +266,30 @@ def reply(monkeypatch, answer):
     return asked
 
 
-def test_deezer_rare_songs_of_famous_artist(monkeypatch, client):
+def test_deezer_takes_popular_songs_of_nearest_artists(monkeypatch, client):
     def answer(url, params):
         if url.endswith("/search/artist"):
             return {"data": [{"id": 1, "name": params["q"], "nb_fan": 9}]}
         if url.endswith("/related"):
-            return {"data": [{"id": 2, "name": "Queen"}]}
-        return {"data": [{"title": f"Песня {n}", "artist": {"name": "Queen"}, "link": ""} for n in range(100)]}
+            return {"data": [{"id": 100 + n, "name": f"Группа {n}"} for n in range(20)]}
+        name = f"Группа {int(url.split('/')[-2]) - 100}"
+        return {"data": [{"title": f"Песня {n}", "artist": {"name": name}, "link": "", "rank": 99 - n} for n in range(15)]}
     asked = reply(monkeypatch, answer)
-    numbers = lambda level: [int(item["title"].split()[1]) for item in sources.similar("deezer", "Ария", "", level, 3)]  # noqa: E731
-    assert min(numbers("rare")) >= 50 and max(numbers("known")) < 10
-    assert len(asked) == 3  # Второй подбор взял каталог из кэша.
+    found = sources.similar("deezer", "Ария", "")
+    assert [item["artist"] for item in found[:8]] == [f"Группа {n}" for n in range(8)]
+    assert len(found) == 32 and {item["popularity"] for item in found} == {99, 98, 97, 96}
+    assert len(asked) == 10
     sources.save_cache()
     sources.cache.clear()
-    numbers("rare")
-    assert len(asked) == 3  # Кэш пережил перезапуск.
+    assert sources.similar("deezer", "Ария", "") == found
+    assert len(asked) == 10  # Кэш пережил перезапуск.
 
 
-def test_yandex_rare_goes_to_song_lists(monkeypatch, client):
-    def track(number, artist, artist_id):
-        return {"id": number, "title": f"Песня {number}", "artists": [{"id": artist_id, "name": artist}]}
-
-    def answer(url, params):
-        if url.endswith("/search"):
-            return {"result": {"tracks": {"results": [track(1, "Ария", 5)]}}}
-        if url.endswith("/similar"):
-            return {"result": {"similarTracks": [track(2, "Кипелов", 7), track(3, "Ария", 5)]}}
-        assert "/artists/7/" in url
-        return {"result": {"tracks": [track(100 + n, "Кипелов", 7) for n in range(50)]}}
-    reply(monkeypatch, answer)
-    found = sources.similar("yandex", "Ария", "Песня 1", "rare", 3)
-    assert found and all(item["artist"] == "Кипелов" and int(item["title"].split()[1]) >= 125 for item in found)
-
-
-def test_slow_source_is_not_awaited(client, monkeypatch):
+def test_slow_reserve_is_skipped(client, monkeypatch):
     release = threading.Event()
+    monkeypatch.setattr(wave, "RESERVE_WAIT", .3)
 
-    def similar(source, artist, title, level, near):
+    def similar(source, artist, title):
         if source == "youtube":
             release.wait(5)
             return []
@@ -330,25 +300,26 @@ def test_slow_source_is_not_awaited(client, monkeypatch):
     assert len(result["items"]) == 10 and result["seconds"] < 3
 
 
-def test_silent_yandex_is_backed_up(client, monkeypatch):
-    release = threading.Event()
-    monkeypatch.setattr(wave, "HEDGE", .1)
+def test_rejected_clips_are_replaced(client, answers):
+    answers["youtube"] = [song("Мусор", f"Ролик {n}", check=True) for n in range(2)] + [song(f"Группа {n}", "Песня", check=True) for n in range(5)]
+    assert {item["artist"] for item in ask(client, limit=5, source="youtube").get_json()["items"]} == {f"Группа {n}" for n in range(5)}
 
-    def similar(source, artist, title, level, near):
-        if source == "yandex":
-            release.wait(5)
-            return []
-        return [song(f"{artist} {n}", "Песня") for n in range(8)]
-    monkeypatch.setattr(sources, "similar", similar)
-    result = ask(client, limit=10).get_json()
-    release.set()
-    assert len(result["items"]) == 10 and result["seconds"] < 3
+
+def test_history_share_is_adjustable(client, answers):
+    client.post("/api/wave/history", json={"text": "\n".join(f"Из истории {n} - Песня" for n in range(20))})
+    answers["yandex"] = [song(f"Группа {n}", "Песня") for n in range(8)]
+    for count in (0, 3, 10):
+        assert client.put("/api/wave/config", json={"history_seeds": count}).status_code == 200
+        assert sum("Из истории" in seed for seed in ask(client).get_json()["seeds"]) == count
+    assert client.get("/api/wave/config").get_json()["history_seeds"] == 10
+    assert len(client.get("/api/wave/config").get_json()["artists"]) == 19
+    assert client.put("/api/wave/config", json={"history_seeds": 11}).status_code == 400
 
 
 def test_progress_tells_what_is_happening(client, monkeypatch):
     seen = []
 
-    def similar(source, artist, title, level, near):
+    def similar(source, artist, title):
         sources.say("ищу исполнителя")
         seen.append(wave.progress("abc"))
         return [song(artist + "!", "Песня")]
@@ -399,34 +370,15 @@ def test_navidrome_connection(client, monkeypatch):
     count = len(asked)
     assert client.put("/api/navidrome", json={**body, "url": "http://other", "password": ""}).status_code == 400
     assert len(asked) == count  # На чужой адрес сохранённый пароль не ушёл.
+    # Временное выключение сохраняет вход.
+    assert client.patch("/api/navidrome", json={"enabled": False}).status_code == 200
+    shown = client.get("/api/navidrome").get_json()
+    assert shown["connected"] and shown["password_set"] and not shown["enabled"] and not navidrome.configured()
+    config = client.get("/api/wave/config").get_json()
+    assert config["navidrome_off"] and not config["navidrome"]
+    assert wave.navidrome_history() == [] and len(asked) == count
+    client.patch("/api/navidrome", json={"enabled": True})
+    assert navidrome.configured()
+    assert client.patch("/api/navidrome", json={"enabled": "да"}).status_code == 400
     client.delete("/api/navidrome")
     assert client.get("/api/navidrome").get_json()["connected"] is False
-
-
-def test_known_prefers_famous_neighbours(monkeypatch, client):
-    def answer(url, params):
-        if url.endswith("/search/artist"):
-            return {"data": [{"id": 1, "name": params["q"], "nb_fan": 9}]}
-        if url.endswith("/related"):
-            return {"data": [{"id": 100 + n, "name": f"Группа {n}", "nb_fan": n} for n in range(20)]}
-        number = int(url.split("/")[-2]) - 100
-        return {"data": [{"title": f"Песня {n}", "artist": {"name": f"Группа {number}"}, "link": ""} for n in range(20)]}
-    reply(monkeypatch, answer)
-    bands = lambda level: {int(item["artist"].split()[1]) for _ in range(30)  # noqa: E731
-                           for item in sources.similar("deezer", "Ария", "", level, 3)}
-    assert min(bands("known")) >= 10
-    assert min(bands("rare")) < 5  # Остальные режимы известность группы не учитывают.
-
-
-def test_known_ranks_yandex_by_likes(monkeypatch, client):
-    def track(number, likes):
-        return {"id": number, "title": f"Песня {number}", "artists": [{"id": number, "name": f"Группа {number}"}], "albums": [{"likesCount": likes}]}
-
-    def answer(url, params):
-        if url.endswith("/similar"):
-            return {"result": {"similarTracks": [track(2, 5), track(3, 9000)]}}
-        return {"result": {"tracks": {"results": [track(1, 0)]}}}
-    reply(monkeypatch, answer)
-    found = sources.similar("yandex", "Группа 1", "Песня 1", "known", 3)
-    merged = wave.rank([(("Группа 1", ""), "yandex", found)], "known")
-    assert max(merged.values(), key=lambda item: item["score"])["artist"] == "Группа 3"

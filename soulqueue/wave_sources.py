@@ -1,9 +1,7 @@
 """Источники похожих треков для «Волны»: Яндекс.Музыка, Deezer, ListenBrainz и YouTube Music.
 
-Каждый источник получает исполнителя, название песни (может быть пустым), уровень известности
-и число соседних исполнителей, а возвращает список словарей artist, title, url, place и fame.
-fame — известность среди остальных советов по той же отправной точке: 1 — самое известное, нет — неизвестно.
-place — место песни среди песен её исполнителя: 1 — самая популярная, 0 — наименее, None — неизвестно.
+Каждый источник получает исполнителя и, если известно, название песни, а возвращает
+список словарей artist, title, url, popularity (None, если источник её не сообщает).
 """
 import json
 import random
@@ -12,9 +10,7 @@ import sqlite3
 import threading
 import time
 import unicodedata
-from bisect import bisect_left
 from collections import deque
-from math import ceil
 
 import requests
 
@@ -24,7 +20,8 @@ TIMEOUT = 5
 CACHE_SECONDS = 7 * 24 * 3600
 CACHE_LIMIT = 4000
 DOWN_SECONDS = 300
-PER_NEIGHBOUR = 4     # песен от каждого соседнего исполнителя
+NEIGHBOURS = 8        # первых похожих исполнителей Deezer
+PER_NEIGHBOUR = 4     # самых популярных песен каждого из них
 USER_AGENT = "SoulseekQueue/1.0"
 LB_ALGORITHM = "session_based_days_9000_session_300_contribution_5_threshold_15_limit_50_skip_30"
 
@@ -178,39 +175,6 @@ def get_json(name, url, params=None, headers=None):
         raise SourceError(f"{name} прислал не JSON") from exc
 
 
-def by_level(tracks, level, count=PER_NEIGHBOUR):
-    """Выбрать песни исполнителя нужной известности. tracks идут от самой популярной к наименее."""
-    unique = {}
-    for track in tracks:
-        unique.setdefault(norm(clean_title(track["title"])), track)
-    size = len(unique)
-    places = list(range(size))
-    if level == "known":
-        chosen = random.sample(places[:10], min(count, size, 10))
-    elif level == "rare":
-        # Нижняя половина списка, но у исполнителя с парой песен выбирать не из чего.
-        half = places[min(size // 2, max(0, size - count)):]
-        chosen = random.sample(half, min(count, len(half)))
-    else:
-        count = min(count, size)
-        chosen = [random.randrange(size * part // count, size * (part + 1) // count) for part in range(count)]
-        random.shuffle(chosen)
-    rows = list(unique.values())
-    return [{"artist": rows[index]["artist"], "title": clean_title(rows[index]["title"]), "url": rows[index]["url"],
-             "place": 1 - index / max(1, size - 1)} for index in chosen]
-
-
-def fame_places(items, value):
-    """Известность каждого среди соседей, от 0 до 1. Сравнение внутри жанра: русский рок не соперничает с Queen."""
-    order = sorted(value(item) for item in items)
-    return [bisect_left(order, value(item)) / max(1, len(order) - 1) for item in items]
-
-
-def in_turn(groups):
-    """Сначала по одной песне каждого исполнителя: иначе первый сосед займёт весь верх списка."""
-    return [group[turn] for turn in range(max(map(len, groups), default=0)) for group in groups if turn < len(group)]
-
-
 # Яндекс.Музыка: неофициальный, но открытый без входа каталог.
 yandex_limit = Limiter(10, 1)
 
@@ -227,17 +191,17 @@ def yandex_get(keep, path, **params):
 def yandex_tracks(items):
     result = []
     for item in items or []:
-        artists = [artist for artist in item.get("artists") or [] if not artist.get("various")]
-        if artists and wanted(artists[0].get("name"), item.get("title"), item.get("version")):
-            result.append({"id": item["id"], "title": item["title"], "artist": artists[0]["name"], "artist_id": artists[0].get("id"),
+        artists = item.get("artists") or []
+        if artists and not artists[0].get("various") and wanted(artists[0].get("name"), item.get("title"), item.get("version")):
+            result.append({"id": item["id"], "title": item["title"], "artist": artists[0]["name"],
                            "names": [artist.get("name") for artist in artists],
                            "likes": max([album.get("likesCount") or 0 for album in item.get("albums") or []], default=0), "url": f"https://music.yandex.ru/track/{item['id']}"})
     return result
 
 
 def yandex_songs(artist_id):
-    """До 100 песен исполнителя в порядке, который отдаёт Яндекс: от популярных."""
-    return yandex_get(lambda result: yandex_tracks(result.get("tracks")), f"/artists/{artist_id}/tracks", **{"page": 0, "page-size": 100})
+    """Песни исполнителя в порядке, который отдаёт Яндекс."""
+    return yandex_get(lambda result: yandex_tracks(result.get("tracks")), f"/artists/{artist_id}/tracks", **{"page": 0, "page-size": 20})
 
 
 def yandex_seed(artist, title):
@@ -256,23 +220,13 @@ def yandex_seed(artist, title):
     return random.choice(songs[:10]) if songs else None
 
 
-def yandex_similar(artist, title, level, near):
+def yandex_similar(artist, title):
     seed = yandex_seed(artist, title)
     if not seed:
         return []
     say(f"запрашиваю похожее на «{clean_title(seed['title'])}»")
     found = yandex_get(lambda result: yandex_tracks(result.get("similarTracks")), f"/tracks/{seed['id']}/similar")
-    direct = [{"artist": item["artist"], "title": clean_title(item["title"]), "url": item["url"], "place": None, "fame": fame}
-              for item, fame in zip(found, fame_places(found, lambda item: item["likes"]))]
-    if level == "known":
-        return direct
-    # «Похожее» почти всегда известное, поэтому за редким идём в списки песен тех же исполнителей.
-    artists = {item["artist_id"]: item["artist"] for item in found if item["artist_id"] and norm(item["artist"]) != norm(artist)}
-    deep = []
-    for artist_id in random.sample(list(artists), min(near, len(artists))):
-        say(f"выбираю песни у «{artists[artist_id]}»")
-        deep.append(by_level(yandex_songs(artist_id), level))
-    return (in_turn(deep) or direct) if level == "rare" else in_turn([in_turn(deep), direct])
+    return [{"artist": item["artist"], "title": clean_title(item["title"]), "url": item["url"], "popularity": item["likes"]} for item in found]
 
 
 # Deezer: открытый каталог, лимит 50 запросов за 5 секунд.
@@ -298,12 +252,12 @@ def deezer_name(item):
 
 
 def deezer_track(item):
-    return {"artist": item["artist"]["name"], "title": item["title"], "url": item.get("link") or ""}
+    return {"artist": item["artist"]["name"], "title": item["title"], "url": item.get("link") or "", "rank": item.get("rank")}
 
 
 def deezer_songs(artist_id):
-    """До 100 песен исполнителя от самой популярной."""
-    return [track for track in deezer_get(deezer_track, f"/artist/{artist_id}/top", limit=100) if wanted(track["artist"], track["title"])]
+    """Самые популярные песни исполнителя."""
+    return [track for track in deezer_get(deezer_track, f"/artist/{artist_id}/top", limit=15) if wanted(track["artist"], track["title"])]
 
 
 def deezer_artist(artist):
@@ -311,23 +265,18 @@ def deezer_artist(artist):
     return max(same_name(deezer_get(deezer_name, "/search/artist", q=artist, limit=25), artist), key=lambda item: item["fans"], default=None)
 
 
-def deezer_similar(artist, title, level, near):
+def deezer_similar(artist, title):
     found = deezer_artist(artist)
     if not found:
         return []
     say("запрашиваю похожих исполнителей")
-    related = deezer_get(deezer_name, f"/artist/{found['id']}/related", limit=20)
-    if level == "known":
-        # Только более известная половина соседей, иначе в список попадают никому не знакомые группы.
-        related = sorted(related, key=lambda item: -item["fans"])[:max(near, ceil(len(related) / 2))]
-    else:
-        related = related[:12]
-    rated = list(zip(related, fame_places(related, lambda item: item["fans"])))
     groups = []
-    for item, fame in random.sample(rated, min(near, len(rated))):
-        say(f"выбираю песни у «{item['name']}»")
-        groups.append([{**track, "fame": fame} for track in by_level(deezer_songs(item["id"]), level)])
-    return in_turn(groups)
+    for near in deezer_get(deezer_name, f"/artist/{found['id']}/related", limit=20)[:NEIGHBOURS]:
+        say(f"читаю популярные песни «{near['name']}»")
+        groups.append([{"artist": near["name"], "title": clean_title(track["title"]), "url": track["url"], "popularity": track["rank"]}
+                       for track in deezer_songs(near["id"])[:PER_NEIGHBOUR]])
+    # Сначала по одной песне каждого исполнителя: иначе первый сосед займёт весь верх списка.
+    return [group[turn] for turn in range(PER_NEIGHBOUR) for group in groups if turn < len(group)]
 
 
 def deezer_has(artist, title):
@@ -340,21 +289,7 @@ def famous_song(artist):
     """Песня, от которой отталкиваться, если известен только исполнитель."""
     found = deezer_artist(artist)
     songs = deezer_songs(found["id"]) if found else []
-    return clean_title(random.choice(songs[:10])["title"]) if songs else ""
-
-
-def deeper(direct, artist, level, near):
-    """ListenBrainz и YouTube советуют известное; песни нужной редкости берём у тех же исполнителей в Deezer."""
-    if level == "known":
-        return direct
-    names = {norm(item["artist"]): item["artist"] for item in direct[:25] if norm(item["artist"]) != norm(artist)}
-    groups = []
-    for name in random.sample(list(names.values()), min(near, len(names))):
-        found = deezer_artist(name)
-        if found:
-            say(f"выбираю песни у «{name}»")
-            groups.append(by_level(deezer_songs(found["id"]), level))
-    return (in_turn(groups) or direct) if level == "rare" else in_turn([in_turn(groups), direct])
+    return clean_title(random.choice(songs[:5])["title"]) if songs else ""
 
 
 # ListenBrainz: открытые наборы данных, токен не нужен.
@@ -369,7 +304,7 @@ def listenbrainz_get(method, **params):
     return cached(["listenbrainz", method, sorted(params.items())], load) or []
 
 
-def listenbrainz_similar(artist, title, level, near):
+def listenbrainz_similar(artist, title):
     title = title or famous_song(artist)
     if not title:
         return []
@@ -383,9 +318,9 @@ def listenbrainz_similar(artist, title, level, near):
     for row in sorted(rows, key=lambda row: -(row["score"] or 0)):
         name, song = row["artist_credit_name"], row["recording_name"]
         if wanted(name, song):
-            result.setdefault(track_key(name, song), {"artist": name, "title": clean_title(song), "place": None,
+            result.setdefault(track_key(name, song), {"artist": name, "title": clean_title(song), "popularity": None,
                                                       "url": f"https://listenbrainz.org/track/{row['recording_mbid']}"})
-    return deeper(list(result.values()), artist, level, near)
+    return list(result.values())
 
 
 # YouTube Music: неофициальный клиент ytmusicapi, без входа.
@@ -444,7 +379,7 @@ def youtube_request(artist, title):
             for item in youtube().get_watch_playlist(videoId=seed["videoId"], radio=True, limit=25)["tracks"][1:]]
 
 
-def youtube_similar(artist, title, level, near):
+def youtube_similar(artist, title):
     title = title or famous_song(artist)
     if not title:
         return []
@@ -452,11 +387,9 @@ def youtube_similar(artist, title, level, near):
     for item in cached(["youtube", norm(artist), norm(title)], lambda: youtube_radio(artist, title)) or []:
         name, song = youtube_track(item)
         if wanted(name, song) and not UNWANTED.search(item.get("title") or ""):
-            # Радио YouTube охотно ставит малоизвестное, поэтому в «Известном» оно уступает другим источникам.
-            # У официального аудио данные точны, а случайный ролик ещё нужно сверить с каталогом.
-            result.append({"artist": name, "title": song, "place": None, "fame": .2, "check": item.get("videoType") != "MUSIC_VIDEO_TYPE_ATV",
+            result.append({"artist": name, "title": song, "popularity": None, "check": True,
                            "url": f"https://music.youtube.com/watch?v={item['videoId']}"})
-    return deeper(result, artist, level, near)
+    return result
 
 
 def warm(source, artist):
@@ -470,7 +403,7 @@ def warm(source, artist):
         if found:
             deezer_songs(found["id"])
             yield
-            for item in deezer_get(deezer_name, f"/artist/{found['id']}/related", limit=20):
+            for item in deezer_get(deezer_name, f"/artist/{found['id']}/related", limit=20)[:NEIGHBOURS]:
                 yield
                 deezer_songs(item["id"])
 
@@ -478,6 +411,6 @@ def warm(source, artist):
 NAMES = {"yandex": "Яндекс.Музыка", "deezer": "Deezer", "listenbrainz": "ListenBrainz", "youtube": "YouTube Music"}
 
 
-def similar(source, artist, title, level, near):
+def similar(source, artist, title):
     # Функция ищется при вызове, чтобы тесты могли её подменить.
-    return globals()[f"{source}_similar"](artist, title, level, near)
+    return globals()[f"{source}_similar"](artist, title)

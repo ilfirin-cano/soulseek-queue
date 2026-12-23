@@ -14,17 +14,25 @@ log = logging.getLogger("soulqueue")
 @bp.get("/api/wave/config")
 def get_config():
     return jsonify(artists=wave.artists(), history=wave.history_size(), navidrome=navidrome.configured(),
+                   navidrome_off=all(navidrome.connection()) and not navidrome.enabled(),
+                   history_seeds=wave.history_seeds(), seeds=wave.SEEDS,
                    playlist_id=wave.PLAYLIST_ID, playlist_name=wave.PLAYLIST_NAME)
 
 
 @bp.put("/api/wave/config")
 def put_config():
-    names = json_body().get("artists")
+    body = json_body()
+    names, count = body.get("artists", wave.artists()), body.get("history_seeds", wave.history_seeds())
     if not isinstance(names, list):
         return jsonify(error="artists должен быть списком исполнителей."), 400
     try:
-        return jsonify(artists=wave.save_artists(names))
-    except ValueError as exc:
+        count = int(count)
+        if not 0 <= count <= wave.SEEDS:
+            raise ValueError(f"Из истории можно брать от 0 до {wave.SEEDS} песен.")
+        names = wave.save_artists(names)
+        save_settings({"wave_history_seeds": count})
+        return jsonify(artists=names, history_seeds=count)
+    except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
 
 
@@ -68,7 +76,7 @@ def wave_progress(job_id):
 @bp.get("/api/navidrome")
 def get_navidrome():
     url, username, password = navidrome.connection()
-    return jsonify(url=url, username=username, password_set=bool(password), connected=navidrome.configured(),
+    return jsonify(url=url, username=username, password_set=bool(password), connected=all(navidrome.connection()), enabled=navidrome.enabled(),
                    saved=bool(settings()["navidrome_url"]))
 
 
@@ -89,13 +97,25 @@ def put_navidrome():
         navidrome.navidrome_call("ping", wait_seconds=6, access=(url, username, password))
     except RuntimeError as exc:
         return jsonify(error=f"{exc}. Подключение не сохранено."), 400
-    save_settings({"navidrome_url": url, "navidrome_username": username, "navidrome_password": password})
+    save_settings({"navidrome_url": url, "navidrome_username": username, "navidrome_password": password,
+                   "navidrome_enabled": "true"})
     wave.forget_navidrome()
     return jsonify(ok=True)
+
+
+@bp.patch("/api/navidrome")
+def switch_navidrome():
+    """Временно выключить или снова включить, не трогая адрес и вход."""
+    value = json_body().get("enabled")
+    if not isinstance(value, bool):
+        return jsonify(error="enabled должен быть true или false."), 400
+    save_settings({"navidrome_enabled": str(value).lower()})
+    wave.forget_navidrome()
+    return jsonify(enabled=value)
 
 
 @bp.delete("/api/navidrome")
 def delete_navidrome():
     save_settings({"navidrome_url": "", "navidrome_username": "", "navidrome_password": ""})
     wave.forget_navidrome()
-    return jsonify(connected=navidrome.configured())
+    return jsonify(connected=all(navidrome.connection()))

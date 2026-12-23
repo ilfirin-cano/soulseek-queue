@@ -365,12 +365,14 @@ $('#settings-open').onclick = event => {
 };
 const navidromeForm = $('#navidrome-form');
 async function loadNavidrome() {
-  const {url, username, password_set, connected, saved} = await api('/api/navidrome');
+  const {url, username, password_set, connected, enabled, saved} = await api('/api/navidrome');
   Object.assign(navidromeForm.elements.url, {value: url});
   Object.assign(navidromeForm.elements.username, {value: username});
   Object.assign(navidromeForm.elements.password, {value: '', placeholder: password_set ? 'Сохранён · введите новый для замены' : 'Не задан'});
-  $('#navidrome-state').textContent = !connected ? 'Не подключён.' : saved ? 'Подключён.' : 'Подключён через файл .env.';
+  $('#navidrome-state').textContent = !connected ? 'Не подключён.' : !enabled ? 'Временно выключен, данные для входа сохранены.' : saved ? 'Подключён.' : 'Подключён через файл .env.';
   $('#navidrome-forget').hidden = !saved;
+  $('#navidrome-switch').hidden = !connected;
+  $('#navidrome-enabled').checked = enabled;
 }
 navidromeForm.onsubmit = event => {
   event.preventDefault();
@@ -379,6 +381,18 @@ navidromeForm.onsubmit = event => {
     toast('Navidrome подключён');
     await loadNavidrome();
     await loadWaveConfig();
+  });
+};
+$('#navidrome-enabled').onchange = event => {
+  const field = event.currentTarget;
+  act(field, async () => {
+    try {
+      await api('/api/navidrome', {method: 'PATCH', body: {enabled: field.checked}});
+      toast(field.checked ? 'Navidrome включён' : 'Navidrome временно выключен');
+    } finally {
+      await loadNavidrome();
+      await loadWaveConfig();
+    }
   });
 };
 $('#navidrome-forget').onclick = event => {
@@ -479,12 +493,13 @@ async function loadWaveConfig() {
   /* Несохранённые правки не затираем. */
   if (waveArtistsSaved === null || field.value === waveArtistsSaved) field.value = saved;
   waveArtistsSaved = saved;
+  if (document.activeElement !== $('#wave-history-seeds')) $('#wave-history-seeds').value = config.history_seeds;
   $('#wave-config-state').textContent = [plural(config.artists.length, 'исполнитель', 'исполнителя', 'исполнителей'),
     config.history ? `в истории ${tracksWord(config.history)}` : 'история не загружена'].join(', ');
   $('#wave-clear').hidden = !config.history;
   $('#wave-navidrome').textContent = config.navidrome
-    ? 'Недавние, частые и любимые песни из Navidrome учитываются сами.' : 'Navidrome не подключён, его прослушивания не учитываются.';
-  $('#wave-navidrome-open').textContent = config.navidrome ? 'Настройки подключения' : 'Подключить Navidrome';
+    ? 'Недавние, частые и любимые песни из Navidrome учитываются сами.' : config.navidrome_off ? 'Navidrome временно выключен, его прослушивания не учитываются.' : 'Navidrome не подключён, его прослушивания не учитываются.';
+  $('#wave-navidrome-open').textContent = config.navidrome || config.navidrome_off ? 'Настройки подключения' : 'Подключить Navidrome';
 }
 function waveMessage(text) {
   $('#wave-block').hidden = Boolean(text);
@@ -493,9 +508,9 @@ function waveMessage(text) {
 }
 $('#wave-save').onclick = event => act(event.currentTarget, async () => {
   const names = $('#wave-artists').value.split('\n').map(name => name.trim()).filter(Boolean);
-  const {artists} = await api('/api/wave/config', {method: 'PUT', body: {artists: names}});
+  const {artists} = await api('/api/wave/config', {method: 'PUT', body: {artists: names, history_seeds: $('#wave-history-seeds').value}});
   $('#wave-artists').value = waveArtistsSaved = artists.join('\n');
-  toast('Список исполнителей сохранён');
+  toast('Настройки волны сохранены');
   await loadWaveConfig();
 });
 $('#wave-import').onclick = () => $('#wave-file').click();

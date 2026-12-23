@@ -22,7 +22,9 @@ DEFAULTS = {
     "lastfm_session_key": "",
     "lastfm_auth_token": "",
     # Подключение из интерфейса; пока оно пустое, действуют переменные NAVIDROME_*.
-    "navidrome_url": "", "navidrome_username": "", "navidrome_password": "",
+    "navidrome_url": "", "navidrome_username": "", "navidrome_password": "", "navidrome_enabled": "true",
+    # Сколько отправных точек «Волны» из десяти брать из прослушиваний.
+    "wave_history_seeds": "6",
     # Отправные точки «Волны», по одному исполнителю на строку; список меняется в интерфейсе.
     "wave_artists": "\n".join((
         "Ария", "Пилот", "Екатерина Яшникова", "Мастер", "Чёрный Обелиск", "Чайф", "Наутилус Помпилиус", "Мельница",

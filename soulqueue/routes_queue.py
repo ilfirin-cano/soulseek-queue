@@ -303,7 +303,7 @@ def get_settings():
     cfg["lastfm_api_key_set"] = bool(cfg.pop("lastfm_api_key"))
     cfg["lastfm_shared_secret_set"] = bool(cfg.pop("lastfm_shared_secret"))
     for key in ("lastfm_session_key", "lastfm_auth_token", "paused", "wave_artists",
-                "navidrome_url", "navidrome_username", "navidrome_password"):
+                "navidrome_url", "navidrome_username", "navidrome_password", "navidrome_enabled", "wave_history_seeds"):
         cfg.pop(key, None)
     return jsonify(cfg)
 

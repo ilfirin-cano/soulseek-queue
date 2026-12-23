@@ -21,8 +21,13 @@ def connection():
     return NAVIDROME_URL, NAVIDROME_USERNAME, NAVIDROME_PASSWORD
 
 
+def enabled():
+    """Подключение можно временно выключить, не стирая его."""
+    return settings()["navidrome_enabled"] == "true"
+
+
 def configured():
-    return all(connection())
+    return enabled() and all(connection())
 
 
 def request_scan():

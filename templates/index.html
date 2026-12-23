@@ -13,7 +13,7 @@
     <div class="brand"><span class="logo" aria-hidden="true">♫</span><h1>Треклист <span>→</span> slskd</h1></div>
     <div class="top-actions">
       <span class="connection" id="connection" role="status">Подключение…</span>
-      <span class="version-label">v0.10</span>
+      <span class="version-label">v0.11</span>
       <button class="icon-button" id="settings-open" aria-label="Настройки" aria-expanded="false" aria-controls="settings-panel" title="Настройки">⚙</button>
     </div>
   </header>
@@ -66,9 +66,9 @@
     <form class="card recommendation-controls" id="wave-form">
       <div class="lastfm-query-grid">
         <label>Что подбирать<select id="wave-level">
-          <option value="known">Известное — главные песни</option>
+          <option value="known">Известное — быстрее находится</option>
           <option value="mixed">Вперемешку</option>
-          <option value="rare">Редкое — забытые песни</option>
+          <option value="rare">Редкое</option>
         </select></label>
         <label>Источник<select id="wave-source">
           <option value="auto">Авто: Яндекс, затем остальные</option>
@@ -84,8 +84,10 @@
     <details class="card lastfm-config" id="wave-config">
       <summary>Исполнители и история · <span id="wave-config-state"></span></summary>
       <label class="wave-artists">Любимые исполнители, по одному на строку<textarea id="wave-artists" spellcheck="false"></textarea></label>
+      <label class="wave-artists">Песен из прослушиваний на один подбор, от 0 до 10<input id="wave-history-seeds" type="number" min="0" max="10" value="6"></label>
+      <p class="form-note">От них ищется похожее, остальные отправные точки до 10 — исполнители из списка.</p>
       <div class="lastfm-buttons wave-buttons">
-        <button class="secondary" type="button" id="wave-save">Сохранить исполнителей</button>
+        <button class="secondary" type="button" id="wave-save">Сохранить</button>
         <button class="secondary" type="button" id="wave-import">Загрузить историю прослушиваний</button>
         <button class="text-button" type="button" id="wave-clear" hidden>Удалить загруженную историю</button>
         <input type="file" id="wave-file" accept=".csv,.json,.jsonl,.txt,.tsv" aria-label="Файл истории" hidden>
@@ -209,6 +211,7 @@
   <form id="navidrome-form">
     <h3>Navidrome</h3>
     <p class="form-note" id="navidrome-state"></p>
+    <label class="toggle-row" id="navidrome-switch" hidden><span>Использовать Navidrome<small>Если выключить, адрес и вход сохранятся.</small></span><input id="navidrome-enabled" type="checkbox"></label>
     <label>Адрес<input name="url" placeholder="http://navidrome:4533" required></label>
     <label>Имя пользователя<input name="username" autocomplete="off" required></label>
     <label>Пароль<input name="password" type="password" autocomplete="new-password"></label>
