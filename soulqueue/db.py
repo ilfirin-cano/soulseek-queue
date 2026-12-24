@@ -86,6 +86,7 @@ def init_db():
             UPDATE recommendation_items SET track_id=NULL WHERE track_id=OLD.id;
             UPDATE playlist_entries SET track_id=NULL WHERE track_id=OLD.id;
             END""")
+        _init_wave_log(db)
         for key, value in {**DEFAULTS, "paused": "false"}.items():
             db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)", (key, str(value)))
         version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -104,6 +105,33 @@ def init_db():
         if version < SCHEMA_VERSION:
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         _recover_interrupted(db)
+
+
+def _init_wave_log(db):
+    """Подробный лог «Волны». Поиск и скачивание её треков записывают триггеры: так не теряется ни один переход."""
+    db.execute("""CREATE TABLE IF NOT EXISTS wave_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, status TEXT, track TEXT, text TEXT NOT NULL)""")
+    now = "(julianday('now')-2440587.5)*86400"
+    wave = f"playlist_id='{config.WAVE_PLAYLIST_ID}'"
+    db.execute(f"""CREATE TRIGGER IF NOT EXISTS wave_log_added AFTER INSERT ON tracks WHEN NEW.{wave} BEGIN
+        INSERT INTO wave_log(at,status,track,text) VALUES({now},NEW.status,NEW.title,
+            CASE WHEN NEW.download_enabled THEN 'Добавлено в очередь: найти и скачать' ELSE 'Добавлено в очередь: только найти' END);
+        END""")
+    db.execute(f"""CREATE TRIGGER IF NOT EXISTS wave_log_changed AFTER UPDATE OF status,result,error,filename ON tracks
+        WHEN NEW.{wave} AND (NEW.status IS NOT OLD.status OR NEW.result IS NOT OLD.result
+            OR (NEW.error IS NOT OLD.error AND NEW.error IS NOT NULL)) BEGIN
+        INSERT INTO wave_log(at,status,track,text) VALUES({now},NEW.status,NEW.title,
+            CASE WHEN NEW.result IS NOT OLD.result THEN COALESCE(NEW.result,'') ELSE '' END
+            || CASE WHEN NEW.error IS NOT OLD.error AND NEW.error IS NOT NULL AND INSTR(COALESCE(NEW.result,''),NEW.error)=0
+                THEN ' · ошибка: ' || NEW.error ELSE '' END
+            || CASE WHEN NEW.filename IS NOT NULL AND (NEW.filename IS NOT OLD.filename OR NEW.username IS NOT OLD.username)
+                THEN ' · файл у ' || COALESCE(NEW.username,'?') || ': ' || NEW.filename ELSE '' END
+            || CASE WHEN NEW.race IS NOT NULL AND OLD.race IS NULL
+                THEN ' · одновременно у ' || json_extract(NEW.race,'$.username') || ': ' || json_extract(NEW.race,'$.filename') ELSE '' END);
+        END""")
+    db.execute(f"""CREATE TRIGGER IF NOT EXISTS wave_log_deleted AFTER DELETE ON tracks WHEN OLD.{wave} BEGIN
+        INSERT INTO wave_log(at,status,track,text) VALUES({now},OLD.status,OLD.title,'Удалено из очереди');
+        END""")
 
 
 def _migrate_to_1(db):

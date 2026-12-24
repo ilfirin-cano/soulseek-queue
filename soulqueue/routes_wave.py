@@ -91,6 +91,21 @@ def wave_progress(job_id):
     return jsonify(wave.progress(job_id) or {})
 
 
+@bp.get("/api/wave/variants/<job_id>")
+def wave_variants(job_id):
+    """Всё, что предложили источники за подбор, с итогом отбора каждого трека."""
+    items = wave.variants(job_id)
+    if items is None:
+        return jsonify(error="Варианты этого подбора уже не хранятся. Подберите треки заново."), 404
+    return jsonify(items=items)
+
+
+@bp.get("/api/wave/log")
+def wave_log():
+    """Подробный лог последнего подбора, поиска и скачивания."""
+    return jsonify(entries=wave.full_log())
+
+
 @bp.get("/api/navidrome")
 def get_navidrome():
     url, username, password = navidrome.connection()

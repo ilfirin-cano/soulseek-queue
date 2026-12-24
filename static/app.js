@@ -565,7 +565,13 @@ function setWaveBusy(busy) {
   waveBusy = busy;
   for (const id of ['wave-load', 'wave-start-find', 'wave-start-download', 'wave-forget']) $(`#${id}`).disabled = busy;
 }
-function showWaveReport(result) {
+let waveReportJob = null;
+function showWaveReport(result, job) {
+  waveReportJob = job;
+  $('#wave-variants').open = false;
+  $('#wave-variants-list').innerHTML = '';
+  $('#wave-variants summary').textContent = `Все предложенные варианты · ${result.variants}`;
+  $('#wave-variants').hidden = !result.variants;
   $('#wave-log').hidden = false;
   $('#wave-log summary').textContent = `Как подбиралось · ${result.seconds.toFixed(1)} с`;
   $('#wave-log ol').innerHTML = result.log.map(line => `<li>${line.at.toFixed(1)} с · ${esc(line.text)}</li>`).join('');
@@ -576,6 +582,42 @@ function showWaveReport(result) {
 const waveRow = (item, box = '') => `<${box ? 'label' : 'div'} class="recommendation-row">${box}
   <span>${esc(`${item.artist} — ${item.title}`)}</span><span class="recommendation-source">${esc(item.source)}</span>
   ${/^https?:/.test(item.url || '') ? `<a href="${esc(item.url)}" target="_blank" rel="noopener">Слушать ↗</a>` : ''}</${box ? 'label' : 'div'}>`;
+$('#wave-variants').ontoggle = async () => {
+  const list = $('#wave-variants-list'), job = waveReportJob;
+  if (!$('#wave-variants').open || list.innerHTML) return;
+  list.textContent = 'Загружаю…';
+  try {
+    const {items} = await api(`/api/wave/variants/${encodeURIComponent(job)}`);
+    if (job !== waveReportJob) return;
+    $('#wave-variants summary').textContent = `Все предложенные варианты · ${items.length}`;
+    const groups = new Map();
+    for (const item of items) groups.set(item.reason, [...(groups.get(item.reason) || []), item]);
+    list.innerHTML = [...groups].map(([reason, rows]) => `<h3>${esc(reason)} · ${rows.length}</h3>`
+      + rows.map(item => waveRow({...item, source: `Похоже на ${item.seeds.join(', ')} · ${item.sources.join(', ')}`})).join('')).join('');
+  } catch (error) {
+    if (job !== waveReportJob) return;
+    list.innerHTML = '';
+    $('#wave-variants').open = false;
+    toast(error.message, true);
+  }
+};
+/* Подробный лог хранится на сервере и дополняется, пока треки ищутся и скачиваются. */
+const waveLogDialog = $('#wave-log-dialog');
+let waveLogHtml = null;
+async function loadWaveLog() {
+  const {entries} = await api('/api/wave/log');
+  $('#wave-log-note').textContent = entries.length
+    ? `Последний подбор, ${new Date(entries[0].at * 1000).toLocaleString('ru')}. Строк: ${entries.length}, обновляется само.`
+    : 'Лог пуст: он появится после следующего подбора.';
+  const html = entries.map(({at, status, track, text}) => `<li><time>${new Date(at * 1000).toLocaleTimeString('ru')}</time>
+    <span class="badge ${BADGES[status] || ''}">${esc(status ? LABELS[status] || status : 'Подбор')}</span>${track ? `<strong>${esc(track)}</strong> ` : ''}${esc(text.replace(/^ · /, ''))}</li>`).join('');
+  if (html !== waveLogHtml) $('#wave-log-lines').innerHTML = waveLogHtml = html;
+}
+$('#wave-full-log').onclick = event => act(event.currentTarget, async () => {
+  await loadWaveLog();
+  waveLogDialog.showModal();
+});
+$('#wave-log-close').onclick = () => waveLogDialog.close();
 const waveOptions = () => ({limit: $('#wave-limit').value, level: $('#wave-level').value, source: $('#wave-source').value});
 /* Подбор с немедленным поиском идёт на сервере; страница только показывает его, в том числе после перезагрузки. */
 async function followRun(job) {
@@ -596,7 +638,7 @@ async function followRun(job) {
           $('#wave-run-items').innerHTML = run.items.map(item => waveRow(item)).join('');
         }
         if (run.done) {
-          if (run.result) showWaveReport(run.result);
+          if (run.result) showWaveReport(run.result, job);
           if (run.error) waveMessage(run.error);
           else if (!shown) waveMessage('Источники не дали новых треков. Попробуйте другой источник или добавьте исполнителей.');
           return;
@@ -652,7 +694,7 @@ $('#wave-form').onsubmit = event => {
       $('#wave-progress').hidden = true;
       setWaveBusy(false);
     }
-    showWaveReport(result);
+    showWaveReport(result, job);
     wave = result.items;
     if (!wave.length) return waveMessage('Источники не дали новых треков. Попробуйте другой источник или добавьте исполнителей.');
     $('#wave-results').innerHTML = wave.map((item, index) => waveRow(item, `<input type="checkbox" data-index="${index}" checked>`)).join('');
@@ -822,6 +864,7 @@ updateRecommendationFields();
   if (!document.hidden) {
     await refresh();
     if (openedPlaylist && !$('#playlists-view').hidden) await openPlaylist(openedPlaylist).catch(() => {});
+    if (waveLogDialog.open) await loadWaveLog().catch(() => {});
   }
   setTimeout(poll, REFRESH_MS);
 })();

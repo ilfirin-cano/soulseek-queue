@@ -15,6 +15,7 @@ def clean():
         store.clear()
     wave.forget_navidrome()
     wave.running.clear()
+    wave.latest = None
 
 
 def song(artist, title, popularity=None, **extra):
@@ -552,3 +553,51 @@ def test_run_errors_are_reported(client, answers):
     state = finished(client, client.post("/api/wave/start", json={}).json["job"])
     assert "исполнителей" in state["error"]
     assert client.get("/api/wave/config").json["running"] is None
+
+
+def test_every_offered_variant_is_explained(client, answers, add_track):
+    add_track(title="Louna - Мама")
+    client.put("/api/wave/config", json={"artists": ["Ария", "Queen"]})
+    answers["youtube"] = [song("Louna", "Мама"), song("Мусор", "Ролик", check=True), *[song("Кипелов", f"Песня {n}") for n in range(3)],
+                          *[song(f"Группа {n}", "Песня") for n in range(5)]]
+    result = ask(client, limit=4, source="youtube", job="one").get_json()
+    items = client.get("/api/wave/variants/one").get_json()["items"]
+    assert result["variants"] == len(items) == 10
+    found = {(item["artist"], item["title"]): item["outcome"] for item in items}
+    assert found["Louna", "Мама"] == "owned" and found["Мусор", "Ролик"] == "unverified"
+    chosen = {(item["artist"], item["title"]) for item in result["items"]}
+    assert {key for key, outcome in found.items() if outcome == "chosen"} == chosen
+    assert all(set(item["seeds"]) == {"Ария", "Queen"} and item["sources"] == ["YouTube Music"] and item["reason"] for item in items)
+    assert client.get("/api/wave/variants/unknown").status_code == 404
+
+
+def test_variants_of_immediate_run(client, answers):
+    client.put("/api/wave/config", json={"artists": ["Ария"]})
+    answers["yandex"] = [song("Louna", f"Песня {n}") for n in range(4)]
+    job = client.post("/api/wave/start", json={"source": "yandex"}).json["job"]
+    state = finished(client, job)
+    outcomes = [item["outcome"] for item in client.get(f"/api/wave/variants/{job}").json["items"]]
+    assert outcomes == ["chosen"] * 2 + ["artist"] * 2 and state["result"]["variants"] == 4
+
+
+def test_full_log_follows_wave_tracks_to_the_end(client, answers, add_track, slskd):
+    from soulqueue.db import update_track
+    client.put("/api/wave/config", json={"artists": ["Ария"]})
+    answers["yandex"] = [song("Louna", "Мама")]
+    finished(client, client.post("/api/wave/start", json={"source": "yandex"}).json["job"])
+    track = client.get("/api/tracks").json[0]["id"]
+    add_track("other", title="Чужой - Трек")
+    update_track("other", status="searching", result="Запрос")
+    update_track(track, status="found", result="Ответили", username="peer", filename="a\\b.mp3")
+    update_track(track, status="downloading", result="InProgress", download_percent=1)
+    update_track(track, status="downloading", result="InProgress", download_percent=50)  # Проценты лог не засоряют.
+    update_track(track, status="download_error", result="Сбой", error="нет связи")
+    client.delete(f"/api/tracks/{track}")
+    entries = client.get("/api/wave/log").json["entries"]
+    assert any("Louna — Мама" in row["text"] for row in entries if not row["status"])
+    assert {row["track"] for row in entries if row["status"]} == {"Louna - Мама"}
+    assert [(row["status"], row["text"]) for row in entries if row["status"]] == [
+        ("queued", "Добавлено в очередь: найти и скачать"), ("found", "Ответили · файл у peer: a\\b.mp3"), ("downloading", "InProgress"),
+        ("download_error", "Сбой · ошибка: нет связи"), ("download_error", "Удалено из очереди")]
+    ask(client, source="yandex")
+    assert not any(row["status"] for row in client.get("/api/wave/log").json["entries"])  # Новый подбор начинает лог заново.
