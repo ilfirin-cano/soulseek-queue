@@ -6,7 +6,7 @@ import uuid
 from flask import Blueprint, jsonify, send_file
 
 from . import playlists
-from .config import RECENT_PLAYLIST_ID, RECENT_PLAYLIST_NAME
+from .config import RECENT_PLAYLIST_ID
 from .db import connect
 from .downloads import retry_track, schedule_download
 from .lastfm import lastfm_recommendations
@@ -33,13 +33,11 @@ def given_items(value):
 
 
 @bp.get("/api/playlists")
-@bp.get("/api/lastfm/playlists")
 def list_all():
     return jsonify(playlists=playlists.list_playlists())
 
 
 @bp.post("/api/playlists")
-@bp.post("/api/lastfm/playlists")
 def create():
     try:
         body = json_body()
@@ -67,7 +65,6 @@ def create():
 
 
 @bp.get("/api/playlists/<playlist_id>")
-@bp.get("/api/lastfm/playlists/<playlist_id>")
 def get_one(playlist_id):
     playlist = playlists.playlist_payload(playlist_id)
     if playlist is None:
@@ -106,16 +103,9 @@ def download_found(playlist_id):
 
 
 @bp.get("/api/playlists/<playlist_id>/download")
-@bp.get("/api/lastfm/playlists/<playlist_id>/download")
 def download_m3u(playlist_id):
     playlist = playlists.playlist_payload(playlist_id)
     if playlist is None:
         return jsonify(error="Плейлист не найден."), 404
     data = io.BytesIO(playlists._playlist_m3u_content(playlist_id).encode("utf-8-sig"))
     return send_file(data, mimetype="audio/x-mpegurl", as_attachment=True, download_name=f"{playlist['name']}.m3u")
-
-
-@bp.get("/api/lastfm/playlists/recent-tracks")
-def recent():
-    return jsonify(playlists.playlist_payload(RECENT_PLAYLIST_ID) or {
-        "id": RECENT_PLAYLIST_ID, "name": RECENT_PLAYLIST_NAME, "items": [], "downloaded_items": [], "updated_at": None})

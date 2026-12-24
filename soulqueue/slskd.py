@@ -47,9 +47,10 @@ def api_request(method, path, **kwargs):
                 response = requests.request(method, cfg["slskd_url"] + "/api/v0" + path,
                                            headers=headers, timeout=30, **kwargs)
             except (requests.ConnectionError, requests.Timeout):
-                state.slskd_error = "slskd недоступен"
+                state.slskd_error, state.slskd_checked = "slskd недоступен", True
                 raise
             state.slskd_error = "slskd отклонил API-ключ" if response.status_code in (401, 403) else None
+            state.slskd_checked = True
             if response.status_code == 429 and attempt < 8:
                 retry_after = response.headers.get("Retry-After")
                 try:
@@ -61,6 +62,14 @@ def api_request(method, path, **kwargs):
                 continue
             response.raise_for_status()
             return response.json() if response.content else None
+
+
+def check_connection():
+    """Спросить slskd, даже если искать и качать нечего: иначе о потере связи узнали бы только при поиске."""
+    try:
+        api_request("GET", "/application")
+    except requests.RequestException:
+        pass  # Недоступность и отказ по ключу api_request уже записал в state.
 
 
 def _collected(search_id, search):

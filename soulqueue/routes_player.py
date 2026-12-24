@@ -2,10 +2,12 @@
 import hashlib
 import hmac
 import secrets
+import threading
+import time
 
 from flask import Blueprint, jsonify, request
 
-from . import navidrome, portions, state, wave
+from . import autofill, navidrome, portions, state, wave
 from .config import API_ACCESS_KEY
 from .db import save_settings, settings
 from .routes_queue import json_body
@@ -23,12 +25,32 @@ def expected_digest():
     return digest(API_ACCESS_KEY) if API_ACCESS_KEY else settings()["api_access_key_hash"]
 
 
+# Плеер опрашивает порцию каждые несколько секунд, поэтому в лог идут только изменившиеся ответы.
+logged, logged_lock = {}, threading.Lock()
+REPEAT_SECONDS = 600
+
+
+def note(key, text, repeat=None):
+    """Записать обращение в лог подбора, если ответ на такое же обращение изменился или прошло repeat секунд."""
+    now = time.time()
+    with logged_lock:
+        before = logged.get(key)
+        if before and before[0] == text and (repeat is None or now - before[1] < repeat):
+            return
+        if len(logged) > 500:
+            logged.clear()
+        logged[key] = text, now
+    wave.log_event("api", text)
+
+
 @bp.before_request
 def check_key():
     expected = expected_digest()
     if not expected:
+        note("denied", "Обращение к /api/v1 отклонено: ключ доступа не создан", REPEAT_SECONDS)
         return jsonify(error="Ключ доступа ещё не создан. Создайте его в настройках приложения."), 401
     if not hmac.compare_digest(digest(request.headers.get("X-API-Key", "")), expected):
+        note("denied", "Обращение к /api/v1 отклонено: неверный ключ", REPEAT_SECONDS)
         return jsonify(error="Неверный ключ доступа. Передайте его в заголовке X-API-Key."), 401
     return None
 
@@ -36,6 +58,7 @@ def check_key():
 @bp.get("/status")
 def status():
     """Проверка ключа и связи; running — номер порции, которая подбирается сейчас."""
+    note("status", "GET /api/v1/status · проверка связи", REPEAT_SECONDS)
     return jsonify(ok=True, running=wave.current_run(), paused=state.pause_event.is_set(),
                    slskd_error=state.slskd_error, navidrome=navidrome.configured())
 
@@ -43,12 +66,21 @@ def status():
 @bp.post("/wave")
 def start():
     """Заказать следующую порцию. Пока одна подбирается, вторая не начинается."""
-    body = json_body()
+    body, at = json_body(), time.time()
+    sent = ", ".join(f"{name}: {body[name]}" for name in ("limit", "level", "source", "source_shares") if name in body)[:300]
+    # Строка пишется после запуска: новый подбор начинает подробный лог заново.
+    asked = f"POST /api/v1/wave · {sent or 'без параметров'}"
     try:
+        wave.checked(body.get("limit", 15), str(body.get("level", "known")), str(body.get("source", "auto")), body.get("source_shares"))
+        if waiting := autofill.shared_portion():
+            wave.log_event("api", f"{asked} → новый подбор не нужен, отдана порция автопополнения {waiting[:8]}", at)
+            return jsonify(id=waiting, started=False), 202
         portion_id, started = wave.start(body.get("limit", 15), str(body.get("level", "known")), str(body.get("source", "auto")),
                                          shares=body.get("source_shares"))
     except (TypeError, ValueError) as exc:
+        wave.log_event("api", f"{asked} → отклонено: {exc}"[:600], at)
         return jsonify(error=str(exc)), 400
+    wave.log_event("api", f"{asked} → {'начат подбор' if started else 'подбор уже идёт'}, порция {portion_id[:8]}", at)
     return jsonify(id=portion_id, started=started), 202
 
 
@@ -56,7 +88,11 @@ def start():
 def portion(portion_id):
     result = portions.payload(portion_id)
     if result is None:
+        note("missing", f"GET /api/v1/wave/{portion_id[:8]} → порция не найдена")
         return jsonify(error="Порция не найдена."), 404
+    waiting = sum(item["state"] in portions.PENDING for item in result["items"])
+    note(portion_id, f"GET /api/v1/wave/{portion_id[:8]} → {'подбирается, ' if result['picking'] else ''}треков {len(result['items'])}, "
+                     f"готово {result['ready']}, ещё в работе {waiting}")
     return jsonify(result)
 
 

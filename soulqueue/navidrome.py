@@ -128,21 +128,31 @@ def played_songs(count):
     return [song for song in found.values() if song.get("playCount")]
 
 
+def last_played(count):
+    """Недавно прослушанные песни, последние сверху."""
+    return native_songs(_sort="playDate", _order="DESC", _start=0, _end=count)
+
+
+def _plain(path):
+    return "/" + unicodedata.normalize("NFC", str(path or "").replace("\\", "/")).strip("/")
+
+
+def same_path(song_path, path):
+    """Тот ли это файл: папка плейлистов может лежать в библиотеке Navidrome глубже, поэтому сверяется конец пути."""
+    return _plain(song_path).endswith(_plain(path))
+
+
 def songs_by_path(paths):
     """Номера песен по путям файлов: {путь от папки плейлистов: название} → {путь: номер}.
 
-    Сравниваются пути, а не теги: у файлов из Soulseek теги бывают неверными. Папка плейлистов может лежать
-    в библиотеке Navidrome глубже, поэтому сверяется конец пути.
+    Сравниваются пути, а не теги: у файлов из Soulseek теги бывают неверными.
     """
-    def plain(path):
-        return "/" + unicodedata.normalize("NFC", str(path or "").replace("\\", "/")).strip("/")
-
     found = {}
 
     def match(songs):
         for song in songs:
             for path in paths:
-                if path not in found and not song.get("missing") and plain(song.get("path")).endswith(plain(path)):
+                if path not in found and not song.get("missing") and same_path(song.get("path"), path):
                     found[path] = song["id"]
 
     match(native_songs(_sort="createdAt", _order="DESC", _start=0, _end=NEW_SONGS))
@@ -152,6 +162,18 @@ def songs_by_path(paths):
         if path not in found:
             match(native_songs(title=paths[path], _sort="createdAt", _order="DESC", _start=0, _end=100))
     return found
+
+
+def check_connection():
+    """Обновить состояние подключения для индикатора: off, ok или bad."""
+    if not configured():
+        state.navidrome_status = {"state": "off", "error": None}
+        return
+    try:
+        navidrome_call("ping", wait_seconds=8)
+        state.navidrome_status = {"state": "ok", "error": None}
+    except RuntimeError as exc:
+        state.navidrome_status = {"state": "bad", "error": str(exc)}
 
 
 def navidrome_scan_monitor():

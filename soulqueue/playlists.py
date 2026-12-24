@@ -160,7 +160,7 @@ def _playlist_entries(playlist_id):
     _seed_playlist_entries(playlist_id)
     root = pathlib.Path(DOWNLOAD_DESTINATION_PATH or NAVIDROME_MUSIC_PATH or ".").resolve()
     with connect() as db:
-        rows = db.execute("SELECT * FROM playlist_entries WHERE playlist_id=? ORDER BY position,id", (playlist_id,)).fetchall()
+        rows = db.execute("SELECT * FROM playlist_entries WHERE playlist_id=? AND removed_at IS NULL ORDER BY position,id", (playlist_id,)).fetchall()
     entries = []
     for row in rows:
         candidate = (root / pathlib.PurePosixPath(row["path"])).resolve()
@@ -274,6 +274,14 @@ def sync_navidrome_playlist():
         navidrome.request_scan()
 
 
+def hide_entries(ids):
+    """Убрать записи из плейлиста, не забывая о них. Файлы остаются."""
+    with playlist_sync_lock:
+        with connect() as db:
+            db.executemany("UPDATE playlist_entries SET removed_at=? WHERE id=?", [(time.time(), entry) for entry in ids])
+    sync_navidrome_playlist()
+
+
 def append_navidrome_playlist_entry(track, local_path):
     if not track["recommendation_id"]:
         return False
@@ -299,9 +307,14 @@ def append_navidrome_playlist_entry(track, local_path):
             if not candidate.is_relative_to(root) or not candidate.is_file():
                 return False
             with connect() as db:
-                exists = db.execute("SELECT 1 FROM playlist_entries WHERE playlist_id=? AND path=?", (playlist_id, normalized_path)).fetchone()
-                if not exists:
-                    position = db.execute("SELECT COALESCE(MAX(position),0)+1 FROM playlist_entries WHERE playlist_id=?", (playlist_id,)).fetchone()[0]
+                exists = db.execute("SELECT removed_at,track_id FROM playlist_entries WHERE playlist_id=? AND path=?", (playlist_id, normalized_path)).fetchone()
+                position = db.execute("SELECT COALESCE(MAX(position),0)+1 FROM playlist_entries WHERE playlist_id=?", (playlist_id,)).fetchone()[0]
+                if exists and exists["removed_at"] and exists["track_id"] != track["id"]:
+                    # Убранный после прослушивания трек скачан заново: он снова новый и встаёт в конец.
+                    db.execute("""UPDATE playlist_entries SET position=?,title=?,track_id=?,created=?,fresh_from=?,heard_at=NULL,removed_at=NULL
+                        WHERE playlist_id=? AND path=?""",
+                               (position, track["title"], track["id"], time.time(), time.time(), playlist_id, normalized_path))
+                elif not exists:
                     db.execute("INSERT INTO playlist_entries(playlist_id,position,path,title,track_id,created) VALUES(?,?,?,?,?,?)",
                                (playlist_id, position, normalized_path, track["title"], track["id"], time.time()))
                 else:

@@ -544,7 +544,7 @@ def test_stopping_queue_stops_the_run(client, slow_seeds):
     client.post("/api/tracks/stop-clear")
     slow_seeds["Второй"].set()
     finished(client, job)
-    assert client.get("/api/tracks").json == [] and client.get("/api/control").json["paused"]
+    assert client.get("/api/tracks").json == [] and client.get("/api/tracks/summary").json["paused"]
 
 
 def test_run_errors_are_reported(client, answers):

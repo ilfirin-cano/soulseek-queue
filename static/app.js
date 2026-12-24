@@ -9,7 +9,7 @@ const LABELS = {
   error_queued: 'Повтор после ошибки', sequential_queued: 'Ждёт повтора', sequential_searching: 'Повторный поиск',
   found: 'Найдено', download_queuing: 'Передача в slskd', download_queued: 'Ждёт скачивания', downloading: 'Скачивается',
   downloaded: 'Скачано', download_error: 'Ошибка скачивания', not_found: 'Не найдено', error: 'Ошибка поиска',
-  recommended: 'Не в очереди', available: 'Скачано',
+  api: 'API', auto: 'Автопополнение', recommended: 'Не в очереди', available: 'Скачано',
 };
 const BADGES = {
   searching: 'searching', retrying: 'searching', sequential_searching: 'searching', found: 'found',
@@ -135,10 +135,20 @@ let paused = false;
 const tracks = new Map();
 $('#stats').innerHTML = GROUPS.map(([key, label]) => `<button class="stat" data-group="${key}" aria-pressed="${key === ''}"><span>${label}</span><strong>0</strong></button>`).join('');
 
-function setConnection(text, className) {
-  const element = $('#connection');
+/* Подключения и поиск показаны отдельно и не вытесняют друг друга. */
+function setConnection(name, text, className = '') {
+  const element = $(`#connection-${name}`);
   if (element.textContent !== text) element.textContent = text;
   element.className = `connection ${className}`;
+}
+function renderConnections({slskd_error: error, slskd_checked: checked, navidrome, groups, paused, search_wait: wait}) {
+  setConnection('slskd', error || (checked ? 'slskd подключён' : 'slskd: проверяю'), error ? 'bad' : checked ? 'ok' : '');
+  setConnection('navidrome', {ok: 'Navidrome подключён', bad: navidrome.error?.includes('Navidrome') ? navidrome.error : `Navidrome: ${navidrome.error}`,
+    off: 'Navidrome не подключён', wait: 'Navidrome: проверяю'}[navidrome.state], {ok: 'ok', bad: 'bad'}[navidrome.state]);
+  const work = [groups.searching && `ищем ${groups.searching}`, groups.downloading && `качаем ${groups.downloading}`].filter(Boolean).join(', ');
+  setConnection('search', paused ? `Поиск на паузе${groups.downloading ? `, качаем ${groups.downloading}` : ''}` : work ? work[0].toUpperCase() + work.slice(1)
+    : groups.waiting && wait > 0 ? `Поиск через ${formatSeconds(wait)}` : groups.waiting ? `Ждут поиска: ${groups.waiting}` : 'Поиск не идёт',
+  !paused && work ? 'busy' : '');
 }
 function rowParts(track) {
   const parts = [];
@@ -216,7 +226,7 @@ function renderSummary(summary) {
   button('#start-staged-button', summary.staged, 'Запустить отложенные');
   button('#download-found-button', found, 'Скачать найденное');
   button('#retry-failed-button', missed + failed, 'Повторить неудачные');
-  setConnection(summary.slskd_error || (paused ? 'Поиск на паузе' : 'Подключено'), summary.slskd_error ? 'bad' : paused ? '' : 'ok');
+  renderConnections(summary);
 }
 async function refresh() {
   const id = ++refreshId;
@@ -232,7 +242,10 @@ async function refresh() {
       $('#more-button').textContent = `Показать ещё · осталось ${rest}`;
     }
   } catch (error) {
-    if (id === refreshId) setConnection(error.message, 'bad');
+    if (id !== refreshId) return;
+    setConnection('slskd', 'slskd: неизвестно');
+    setConnection('navidrome', 'Navidrome: неизвестно');
+    setConnection('search', error.message, 'bad');
   }
 }
 function filterChanged() { shown = PAGE; refresh(); }
@@ -590,6 +603,23 @@ $('#wave-mix-even').onclick = () => {
   saveMix();
 };
 $('#wave-source').onchange = $('#wave-limit').oninput = showMix;
+function showAutofill({enabled, ready, pending, wanted, problem}) {
+  $('#wave-autofill').checked = enabled;
+  $('#wave-autofill-state').textContent = !enabled ? 'Выключено: новые треки появляются только после ручного подбора или заказа плеера.'
+    : problem ? `Сейчас не работает: ${problem}.`
+      : `Новых треков готово: ${ready}, в работе: ${pending}. Когда их меньше ${wanted}, заказывается ещё 15. Через 2 часа после прослушивания старые уходят из плейлиста, файлы остаются.`;
+}
+$('#wave-autofill').onchange = event => {
+  const field = event.currentTarget;
+  act(field, async () => {
+    try {
+      await api('/api/wave/config', {method: 'PUT', body: {autofill: field.checked}});
+      toast(field.checked ? 'Автопополнение включено' : 'Автопополнение выключено');
+    } finally {
+      await loadWaveConfig();
+    }
+  });
+};
 async function loadWaveConfig() {
   const config = await api('/api/wave/config');
   buildMix(config.sources, config.source_shares);
@@ -601,6 +631,7 @@ async function loadWaveConfig() {
   waveSeeds = config.seeds;
   if (document.activeElement !== $('#wave-history-share')) $('#wave-history-share').value = config.history_share;
   showWaveShare();
+  showAutofill(config.autofill);
   $('#wave-config-state').textContent = [plural(config.artists.length, 'исполнитель', 'исполнителя', 'исполнителей'),
     config.history ? `в истории ${tracksWord(config.history)}` : 'история не загружена'].join(', ');
   $('#wave-clear').hidden = !config.history;
@@ -1007,6 +1038,7 @@ updateRecommendationFields();
     await refresh();
     if (openedPlaylist && !$('#playlists-view').hidden) await openPlaylist(openedPlaylist).catch(() => {});
     if (waveLogDialog.open) await loadWaveLog().catch(() => {});
+    if (!$('#wave-view').hidden && !$('#wave-autofill').disabled) await api('/api/wave/config').then(config => showAutofill(config.autofill)).catch(() => {});
   }
   setTimeout(poll, REFRESH_MS);
 })();

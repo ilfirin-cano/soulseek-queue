@@ -5,7 +5,7 @@ import time
 from flask import Blueprint, jsonify, render_template, request
 
 from . import state
-from .config import DOWNLOADING, FINISHED, MAX_STALL_SECONDS, RUNNING_SEARCHES, SEARCHING, STATUS_GROUPS, sql_list
+from .config import DOWNLOADING, FINISHED, MAX_STALL_SECONDS, SEARCHING, STATUS_GROUPS, sql_list
 from .db import connect, get_track, save_settings, settings
 from .downloads import retry_track, schedule_download
 from .playlists import queue_recommendations
@@ -78,7 +78,8 @@ def tracks_summary():
         first_pass_seconds=round(times["first_pass"] + times["running_first"], 1),
         search_seconds=round(times["total"] + times["running"], 1),
         search_wait=round(max(0, (state.search_resume_at or 0) - now)),
-        paused=state.pause_event.is_set(), slskd_error=state.slskd_error)
+        paused=state.pause_event.is_set(), slskd_error=state.slskd_error,
+        slskd_checked=state.slskd_checked, navidrome=state.navidrome_status)
 
 
 @bp.post("/api/tracks")
@@ -218,11 +219,6 @@ def download_found_tracks():
     return jsonify(queued=sum(schedule_download(row["id"]) for row in rows))
 
 
-@bp.get("/api/control")
-def get_control():
-    return jsonify(paused=state.pause_event.is_set())
-
-
 @bp.post("/api/control")
 def set_control():
     action = json_body().get("action")
@@ -238,56 +234,6 @@ def set_control():
         state.queue_event.set()
         return jsonify(ok=True, paused=False)
     return jsonify(error="Ожидалось действие stop или resume."), 400
-
-
-@bp.get("/api/health/queue")
-def queue_health():
-    """Сводное состояние без списка треков."""
-    now = time.time()
-    cfg = settings()
-    waiting_statuses = ("queued", "retry_wait", "retry_queued", "error_queued", "sequential_queued")
-    with connect() as db:
-        counts = {row["status"]: row["count"] for row in db.execute("SELECT status,COUNT(*) AS count FROM tracks GROUP BY status")}
-        active_rows = db.execute(f"""SELECT title,status,pass,updated,search_started_at FROM tracks
-            WHERE status IN {sql_list((*RUNNING_SEARCHES, *DOWNLOADING))}""").fetchall()
-    searches = sum(counts.get(status, 0) for status in RUNNING_SEARCHES)
-    downloads = sum(counts.get(status, 0) for status in DOWNLOADING)
-    waiting = sum(counts.get(status, 0) for status in waiting_statuses)
-    suspected_stuck = []
-    for row in active_rows:
-        age = max(0, int(now - (row["updated"] or now)))
-        if row["status"] == "claimed":
-            limit = 30
-        elif row["status"] in SEARCHING:
-            age = max(0, int(now - (row["search_started_at"] or row["updated"] or now)))
-            limit = (cfg["retry_seconds"] if row["pass"] >= 2 else cfg["search_seconds"]) + 75
-        elif row["status"] == "download_queuing":
-            limit = 60
-        else:
-            # Монитор загрузок обновляет эти записи каждую секунду.
-            limit = 15
-        if age > limit:
-            suspected_stuck.append({"title": row["title"], "status": row["status"], "age_seconds": age})
-    with state.lock:
-        workers, last_error = state.active, state.scheduler_last_error
-        last_error_at, last_cycle_at = state.scheduler_last_error_at, state.scheduler_last_cycle_at
-    alive = bool(state.scheduler_thread and state.scheduler_thread.is_alive())
-    paused = state.pause_event.is_set()
-    if not alive or suspected_stuck or state.slskd_error or (last_error and (waiting or downloads)):
-        overall = "attention"
-    elif searches or downloads:
-        overall = "running"
-    elif waiting:
-        overall = "paused" if paused else "queued"
-    else:
-        overall = "idle"
-    return jsonify(
-        state=overall, paused=paused, slskd_error=state.slskd_error,
-        scheduler={"alive": alive, "wake_pending": state.queue_event.is_set(), "last_cycle_at": last_cycle_at,
-                   "last_error": last_error, "last_error_at": last_error_at},
-        activity={"searches": searches, "downloads": downloads, "workers": workers, "waiting": waiting,
-                  "staged": counts.get("staged", 0)},
-        status_counts=counts, suspected_stuck=suspected_stuck, checked_at=now)
 
 
 @bp.get("/api/health/live")
@@ -306,7 +252,8 @@ def get_settings():
     cfg["lastfm_shared_secret_set"] = bool(cfg.pop("lastfm_shared_secret"))
     for key in ("lastfm_session_key", "lastfm_auth_token", "paused", "wave_artists",
                 "navidrome_url", "navidrome_username", "navidrome_password", "navidrome_enabled", "wave_history_share",
-                "wave_forgotten_at", "wave_log_from", "wave_history_log_from", "api_access_key_hash"):
+                "wave_forgotten_at", "wave_log_from", "wave_history_log_from", "api_access_key_hash",
+                "wave_autofill", "wave_last_heard", "wave_autofill_tries"):
         cfg.pop(key, None)
     return jsonify(cfg)
 
@@ -330,4 +277,7 @@ def put_settings():
     except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
     save_settings(values)
+    if values["slskd_url"] != current["slskd_url"] or "api_key" in values:
+        state.slskd_checked = False
+    state.slskd_check_event.set()
     return jsonify(ok=True)

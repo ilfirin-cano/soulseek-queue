@@ -146,7 +146,7 @@ def test_pause_survives_restart(client):
     client.post("/api/control", json={"action": "stop"})
     state.pause_event.clear()
     state.load_pause()
-    assert client.get("/api/control").json["paused"]
+    assert client.get("/api/tracks/summary").json["paused"]
     client.post("/api/tracks", json={"tracks": "a"})
     assert not settings()["paused"]
 
@@ -243,7 +243,6 @@ def test_long_playlist_names_stay_unique(client):
 
 def test_pages_and_health(client):
     assert client.get("/").status_code == 200
-    assert client.get("/api/health/queue").json["state"] == "attention"
     assert client.get("/api/health/live").status_code == 503
 
 

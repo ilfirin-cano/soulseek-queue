@@ -172,6 +172,8 @@ def forget_navidrome():
     navidrome_cache.update(at=0.0, songs=[], error=None)
     navidrome.session.clear()
     portions.lookup.update(next=0.0, error=None)
+    state.navidrome_status = {"state": "wait", "error": None}
+    state.navidrome_check_event.set()
 
 
 def navidrome_history():
@@ -481,6 +483,15 @@ def variants(key):
     with jobs_lock:
         job = jobs.get(key)
     return job.variants() if job else None
+
+
+def log_event(status, text, at=None):
+    """Строка лога не от подбора: обращение по API («api») или автопополнение («auto»)."""
+    try:
+        with connect() as db:
+            db.execute("INSERT INTO wave_log(at,status,text) VALUES(?,?,?)", (at or time.time(), status, text))
+    except sqlite3.Error as exc:
+        log.warning("Could not save wave log: %s", exc)
 
 
 def full_log():

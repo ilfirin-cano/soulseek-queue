@@ -63,6 +63,17 @@ def find_completed_file(track, transfer=None):
     return matches[0] if matches else None
 
 
+def remove_empty_folders(folder):
+    """Удалить папку, из которой забрали файл, и её родителей, пока они пусты. Сама папка загрузок остаётся."""
+    root, folder = pathlib.Path(SLSKD_DOWNLOADS_PATH).resolve(), folder.resolve()
+    while folder != root and folder.is_relative_to(root):
+        try:
+            folder.rmdir()  # Непустую папку rmdir не удаляет.
+        except OSError:
+            return
+        folder = folder.parent
+
+
 def move_completed_file(track, transfer=None):
     with file_move_lock:
         fresh = get_track(track["id"])
@@ -127,6 +138,8 @@ def _move_completed_file_locked(track, transfer=None):
                     shutil.move(str(source), str(destination))
             else:
                 shutil.move(str(source), str(destination))
+            if not source.is_relative_to(destination_root):
+                remove_empty_folders(source.parent)
         local_path = destination.relative_to(destination_root).as_posix()
         update_track(track["id"], local_path=local_path, move_attempts=0,
                      result=f"Скачано · перемещено в {local_path}")

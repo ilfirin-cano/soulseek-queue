@@ -21,6 +21,11 @@ scheduler_last_error_at = None
 scheduler_last_cycle_at = None
 scheduler_thread = None
 slskd_error = None
+# Отвечал ли slskd хоть раз после запуска и что известно о Navidrome: state — wait, off, ok или bad.
+slskd_checked = False
+navidrome_status = {"state": "wait", "error": None}
+# Проверить подключение, не дожидаясь срока.
+slskd_check_event, navidrome_check_event = threading.Event(), threading.Event()
 
 # Треки, постановка которых в slskd выполняется прямо сейчас.
 enqueuing = set()

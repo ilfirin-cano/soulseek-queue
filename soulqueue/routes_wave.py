@@ -3,7 +3,7 @@ import logging
 
 from flask import Blueprint, jsonify, request
 
-from . import navidrome, wave
+from . import autofill, navidrome, wave
 from .db import save_settings, settings
 from .routes_queue import json_body
 
@@ -17,7 +17,8 @@ def get_config():
                    navidrome_off=all(navidrome.connection()) and not navidrome.enabled(),
                    history_share=wave.history_share(), seeds=wave.SEEDS,
                    source_shares=wave.source_shares(), sources=list(wave.NAMES.items()),
-                   playlist_id=wave.PLAYLIST_ID, playlist_name=wave.PLAYLIST_NAME, running=wave.current_run())
+                   playlist_id=wave.PLAYLIST_ID, playlist_name=wave.PLAYLIST_NAME, running=wave.current_run(),
+                   autofill=autofill.summary())
 
 
 @bp.put("/api/wave/config")
@@ -26,6 +27,9 @@ def put_config():
     names, share = body.get("artists", wave.artists()), body.get("history_share", wave.history_share())
     if not isinstance(names, list):
         return jsonify(error="artists должен быть списком исполнителей."), 400
+    refill = body.get("autofill", autofill.enabled())
+    if not isinstance(refill, bool):
+        return jsonify(error="autofill должен быть true или false."), 400
     try:
         share = int(share)
         if not 0 <= share <= 100:
@@ -33,7 +37,7 @@ def put_config():
         # Сначала проверяется всё, чтобы при ошибке не сохранилась половина настроек.
         shares = wave.checked_shares(body["source_shares"]) if "source_shares" in body else wave.source_shares()
         names = wave.save_artists(names)
-        save_settings({"wave_history_share": share})
+        save_settings({"wave_history_share": share, "wave_autofill": str(refill).lower()})
         return jsonify(artists=names, history_share=share, source_shares=wave.save_shares(shares))
     except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400

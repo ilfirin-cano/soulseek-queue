@@ -12,8 +12,12 @@
   <header class="top">
     <div class="brand"><span class="logo" aria-hidden="true">♫</span><h1>Треклист <span>→</span> slskd</h1></div>
     <div class="top-actions">
-      <span class="connection" id="connection" role="status">Подключение…</span>
-      <span class="version-label">v0.0.21</span>
+      <div class="connections" role="status">
+        <span class="connection" id="connection-slskd">slskd</span>
+        <span class="connection" id="connection-navidrome">Navidrome</span>
+        <span class="connection" id="connection-search">Поиск</span>
+      </div>
+      <span class="version-label">v0.0.22</span>
       <button class="icon-button" id="settings-open" aria-label="Настройки" aria-expanded="false" aria-controls="settings-panel" title="Настройки">⚙</button>
     </div>
   </header>
@@ -96,6 +100,9 @@
         <button class="secondary" type="button" id="wave-forget" title="Очередь, плейлисты и файлы не удаляются">Забыть показанное и имеющееся</button>
       </div>
     </form>
+    <div class="card wave-autofill">
+      <label class="toggle-row"><span>Пополнять «Мою волну» автоматически<small id="wave-autofill-state"></small></span><input id="wave-autofill" type="checkbox"></label>
+    </div>
     <details class="card lastfm-config" id="wave-config">
       <summary>Исполнители и история · <span id="wave-config-state"></span></summary>
       <label class="wave-artists">Любимые исполнители, по одному на строку<textarea id="wave-artists" spellcheck="false"></textarea></label>
@@ -143,10 +150,6 @@
         <div id="wave-variants-list"></div>
       </details>
     </details>
-    <div class="wave-logs">
-      <button class="secondary" type="button" id="wave-full-log">Подробный лог подбора, поиска и скачивания</button>
-      <button class="secondary" type="button" id="wave-history-log">Постоянный лог всех подборов</button>
-    </div>
   </section>
 
   <section id="playlists-view" role="tabpanel" aria-labelledby="tab-playlists" hidden>
@@ -212,6 +215,11 @@
     </div>
     <div id="recommendation-message" class="empty" role="status">Выберите список и нажмите «Показать рекомендации»</div>
   </section>
+
+  <div class="wave-logs">
+    <button class="secondary" type="button" id="wave-full-log">Подробный лог подбора, поиска и скачивания</button>
+    <button class="secondary" type="button" id="wave-history-log">Постоянный лог всех подборов</button>
+  </div>
 </main>
 
 <aside class="settings-panel" id="settings-panel" aria-label="Настройки поиска" hidden>
