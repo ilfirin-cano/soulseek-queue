@@ -485,7 +485,14 @@ $('#playlist-detail').onclick = event => {
 };
 
 /* Волна */
-let wave = [], wavePlaylist = {}, waveArtistsSaved = null;
+let wave = [], wavePlaylist = {}, waveArtistsSaved = null, waveSeeds = 30;
+function showWaveShare() {
+  const share = Math.max(0, Math.min(100, Number($('#wave-history-share').value) || 0));
+  const songs = share && Math.max(1, Math.round(waveSeeds * share / 100)), artists = waveSeeds - songs;
+  $('#wave-share-note').textContent = !share ? `Похожее ищется только по исполнителям из списка, до ${waveSeeds} за подбор. Прослушивания не читаются.`
+    : `Похожее ищется по ${waveSeeds} отправным точкам: песен из прослушиваний — ${songs}, исполнителей из списка — ${artists}. Если чего-то не хватает, добавляется другое.`;
+}
+$('#wave-history-share').oninput = showWaveShare;
 async function loadWaveConfig() {
   const config = await api('/api/wave/config');
   wavePlaylist = {playlist_id: config.playlist_id, name: config.playlist_name, mode: 'wave'};
@@ -493,7 +500,9 @@ async function loadWaveConfig() {
   /* Несохранённые правки не затираем. */
   if (waveArtistsSaved === null || field.value === waveArtistsSaved) field.value = saved;
   waveArtistsSaved = saved;
-  if (document.activeElement !== $('#wave-history-seeds')) $('#wave-history-seeds').value = config.history_seeds;
+  waveSeeds = config.seeds;
+  if (document.activeElement !== $('#wave-history-share')) $('#wave-history-share').value = config.history_share;
+  showWaveShare();
   $('#wave-config-state').textContent = [plural(config.artists.length, 'исполнитель', 'исполнителя', 'исполнителей'),
     config.history ? `в истории ${tracksWord(config.history)}` : 'история не загружена'].join(', ');
   $('#wave-clear').hidden = !config.history;
@@ -509,7 +518,7 @@ function waveMessage(text) {
 }
 $('#wave-save').onclick = event => act(event.currentTarget, async () => {
   const names = $('#wave-artists').value.split('\n').map(name => name.trim()).filter(Boolean);
-  const {artists} = await api('/api/wave/config', {method: 'PUT', body: {artists: names, history_seeds: $('#wave-history-seeds').value}});
+  const {artists} = await api('/api/wave/config', {method: 'PUT', body: {artists: names, history_share: $('#wave-history-share').value}});
   $('#wave-artists').value = waveArtistsSaved = artists.join('\n');
   toast('Настройки волны сохранены');
   await loadWaveConfig();
