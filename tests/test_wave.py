@@ -726,3 +726,19 @@ def test_source_shares_are_saved_and_checked(client, answers):
     for bad in ({}, [], None, {"yandex": 0}, {"yandex": 101}, {"yandex": -1, "deezer": 9}, {"x": 1}, {"yandex": "x"}):
         assert client.put("/api/wave/config", json={"source_shares": bad}).status_code == 400
     assert ask(client, source="all", source_shares={"x": 1}).status_code == 400
+
+
+@pytest.mark.parametrize("error,reason", [
+    (requests.ConnectionError("NameResolutionError: Failed to resolve"), "DNS"),
+    (requests.exceptions.SSLError("SSL: UNEXPECTED_EOF_WHILE_READING"), "защищённого"),
+    (requests.ConnectionError("Connection refused"), "не принимает"),
+    (requests.ConnectionError("Connection aborted.", ConnectionResetError(104, "Connection reset by peer")), "оборвано"),
+])
+def test_lost_connection_is_explained(client, monkeypatch, error, reason):
+    def get(*args, **kwargs):
+        raise error
+    monkeypatch.setattr(requests, "get", get)
+    client.put("/api/wave/config", json={"artists": ["Ария"]})
+    result = ask(client, source="yandex").json
+    assert reason in result["sources"][0]["error"]
+    assert any("сбой соединения" in row["text"] for row in client.get("/api/wave/log").json["entries"])

@@ -107,6 +107,22 @@ def cached(key, load):
     return value
 
 
+def broken_by(exc):
+    """Почему не удалось соединиться, понятными словами."""
+    text = f"{type(exc).__name__} {exc}"
+    for marks, reason in (
+            (("NameResolution", "getaddrinfo", "Name or service", "name resolution"), "не определяется адрес сервера, проверьте DNS"),
+            (("ProxyError",), "не отвечает прокси"),
+            (("CERTIFICATE_VERIFY_FAILED",), "сертификат сервера не принят"),
+            (("SSLError", "SSL:"), "обрыв при установке защищённого соединения"),
+            (("Connection refused",), "сервер не принимает подключение"),
+            (("unreachable", "No route"), "нет маршрута до сервера"),
+            (("reset by peer", "RemoteDisconnected", "Connection aborted", "Connection broken"), "соединение оборвано")):
+        if any(mark in text for mark in marks):
+            return reason
+    return type(exc).__name__
+
+
 def get_json(name, url, params=None, headers=None):
     # Каждый запрос отдельный, без общей сессии: с её cookie Яндекс узнаёт посетителя, и ответы могут меняться.
     headers = {"User-Agent": USER_AGENT, **(headers or {})}
@@ -118,7 +134,8 @@ def get_json(name, url, params=None, headers=None):
     except requests.Timeout as exc:
         raise SourceError(f"{name} отвечает слишком долго") from exc
     except requests.RequestException as exc:
-        raise SourceError(f"{name}: нет соединения") from exc
+        say(f"сбой соединения: {str(exc)[:400]}")
+        raise SourceError(f"{name}: нет соединения ({broken_by(exc)})") from exc
     if response.status_code == 451:
         raise SourceError(f"{name} недоступен в стране, где работает приложение", refused=True)
     if response.status_code in (401, 403, 429):
