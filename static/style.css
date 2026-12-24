@@ -128,6 +128,7 @@ progress::-webkit-progress-value{background:var(--green)}
 .recommendation-row:first-child{border-top:0}
 .recommendation-row span{overflow-wrap:anywhere}
 .recommendation-source{color:var(--muted);font-size:12px}
+#wave-run-items .recommendation-row{grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) auto}
 
 /* Настройки */
 .settings-panel{position:sticky;top:0;flex:0 0 370px;height:100vh;overflow-y:auto;padding:26px;background:#171c19;border-left:1px solid var(--line-strong)}
@@ -166,6 +167,9 @@ dialog p{margin-top:10px;color:var(--muted)}
   .recommendation-row{grid-template-columns:auto minmax(0,1fr) auto;padding:12px 14px}
   .recommendation-source{grid-column:2}
   .recommendation-row a{grid-column:3;grid-row:1}
+  #wave-run-items .recommendation-row{grid-template-columns:minmax(0,1fr) auto}
+  #wave-run-items .recommendation-source{grid-column:1}
+  #wave-run-items a{grid-column:2}
 }
 @media(max-width:440px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
