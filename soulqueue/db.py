@@ -6,7 +6,7 @@ import time
 from . import config
 from .config import DEFAULTS, RUNNING_SEARCHES, sql_list
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def connect():
@@ -94,6 +94,11 @@ def init_db():
         if version == 1:
             # Выпуск 0.06 заменил ожидание пира с 5 на 600 секунд; возвращаем прежнее значение.
             db.execute("UPDATE settings SET value='5' WHERE key='download_stall_seconds' AND value='600'")
+        # До версии 4 хранилось число песен из десяти отправных точек, теперь — проценты.
+        db.execute("""UPDATE settings SET value=(SELECT CAST(MAX(0,MIN(10,CAST(value AS INTEGER)))*10 AS TEXT)
+            FROM settings WHERE key='wave_history_seeds')
+            WHERE key='wave_history_share' AND EXISTS(SELECT 1 FROM settings WHERE key='wave_history_seeds')""")
+        db.execute("DELETE FROM settings WHERE key='wave_history_seeds'")
         if version in (1, 2):
             _restore_first_wave(db)
         if version < SCHEMA_VERSION:
@@ -123,7 +128,7 @@ def _restore_first_wave(db):
     db.execute("DELETE FROM wave_shown")
     imported = db.execute("SELECT COUNT(*) FROM wave_history").fetchone()[0]
     if not imported and not (config.NAVIDROME_URL and config.NAVIDROME_USERNAME and config.NAVIDROME_PASSWORD):
-        db.execute("UPDATE settings SET value='0' WHERE key='wave_history_seeds' AND value='6'")
+        db.execute("UPDATE settings SET value='0' WHERE key='wave_history_share' AND value='60'")
 
 
 def _recover_interrupted(db):

@@ -157,8 +157,12 @@ def test_history_is_replaced_and_deleted(client):
 def test_seeds_mix_history_and_artists():
     history = [(f"Из истории {n}", "Песня", n, n) for n in range(50)]
     seeds = wave.choose_seeds(history, [f"Из списка {n}" for n in range(20)])
-    assert len(seeds) == wave.SEEDS and sum(title == "Песня" for _, title in seeds) == 6
-    assert len({artist for artist, _ in seeds}) == wave.SEEDS
+    assert len(seeds) == wave.SEEDS and sum(title == "Песня" for _, title in seeds) == 18
+    assert len({artist for artist, _ in seeds}) == wave.SEEDS == 30
+    # Чего не хватает в одной части, добирается из другой.
+    assert sum(title == "Песня" for _, title in wave.choose_seeds(history, ["Один"])) == 29
+    assert sum(title == "Песня" for _, title in wave.choose_seeds(history[:3], [f"Из списка {n}" for n in range(40)])) == 3
+    assert not any(title for _, title in wave.choose_seeds(history, ["Один"], 0))
 
 
 def test_search_first_download_later(client, answers, slskd):
@@ -241,13 +245,28 @@ def test_youtube_titles():
 
 def test_navidrome_history(monkeypatch):
     monkeypatch.setattr(wave.navidrome, "configured", lambda: True)
-    replies = {"getAlbumList2": {"albumList2": {"album": [{"id": "a"}]}},
-               "getAlbum": {"album": {"song": [{"artist": "Ария", "title": "Штиль", "playCount": 3, "played": "2025-12-31T12:00:00.123Z"},
-                                               {"artist": "Ария", "title": "Не слушал"}]}},
-               "getStarred2": {"starred2": {"song": [{"artist": "Queen", "title": "Mustapha"}]}}}
+    monkeypatch.setattr(wave.navidrome, "connection", lambda: ("http://music", "me", "secret"))
+    asked = []
+
+    def request(method, url, json=None, params=None, headers=None, **kwargs):
+        asked.append((method, url, (params or {}).get("_sort")))
+        response = requests.Response()
+        response.status_code = 200
+        if url.endswith("/auth/login"):
+            answer = {"token": "t"} if json == {"username": "me", "password": "secret"} else {}
+        else:
+            assert headers == {"X-ND-Authorization": "Bearer t"} and params["_order"] == "DESC"
+            answer = [{"id": "1", "artist": "Ария", "title": "Штиль", "playCount": 3, "playDate": "2025-12-31T12:00:00.123Z"},
+                      {"id": "2", "artist": "Ария", "title": "Не слушал"}]
+        response._content = requests.compat.json.dumps(answer).encode()
+        return response
+    monkeypatch.setattr(requests, "request", request)
+    replies = {"getStarred2": {"starred2": {"song": [{"artist": "Queen", "title": "Mustapha"}]}}}
     monkeypatch.setattr(wave.navidrome, "navidrome_call", lambda method, **params: replies[method])
     songs = {row[1]: row for row in wave.navidrome_history()}
     assert set(songs) == {"Штиль", "Mustapha"}
+    assert sorted(asked, key=str) == [("GET", "http://music/api/song", "playCount"), ("GET", "http://music/api/song", "playDate"),
+                                      ("POST", "http://music/auth/login", None)]
     assert songs["Штиль"][2] == 3 and abs(songs["Штиль"][3] - time.mktime((2025, 12, 31, 12, 0, 0, 0, 0, -1))) < 7200
 
 
@@ -305,12 +324,13 @@ def test_rejected_clips_are_replaced(client, answers):
 def test_history_share_is_adjustable(client, answers):
     client.post("/api/wave/history", json={"text": "\n".join(f"Из истории {n} - Песня" for n in range(20))})
     answers["yandex"] = [song(f"Группа {n}", "Песня") for n in range(8)]
-    for count in (0, 3, 10):
-        assert client.put("/api/wave/config", json={"history_seeds": count}).status_code == 200
+    client.put("/api/wave/config", json={"artists": [f"Из списка {n}" for n in range(30)]})
+    for share, count in ((0, 0), (1, 1), (30, 9), (50, 15)):
+        assert client.put("/api/wave/config", json={"history_share": share}).status_code == 200
         assert sum("Из истории" in seed for seed in ask(client).get_json()["seeds"]) == count
-    assert client.get("/api/wave/config").get_json()["history_seeds"] == 10
-    assert len(client.get("/api/wave/config").get_json()["artists"]) == 19
-    assert client.put("/api/wave/config", json={"history_seeds": 11}).status_code == 400
+    assert client.get("/api/wave/config").get_json()["history_share"] == 50
+    assert len(client.get("/api/wave/config").get_json()["artists"]) == 30
+    assert client.put("/api/wave/config", json={"history_share": 101}).status_code == 400
 
 
 def test_progress_tells_what_is_happening(client, monkeypatch):
@@ -336,10 +356,29 @@ def test_upgrade_restores_first_wave(client):
     init_db()
     with connect() as db:
         assert db.execute("SELECT COUNT(*) FROM wave_shown").fetchone()[0] == 0
-    assert settings()["wave_history_seeds"] == "0"
-    client.put("/api/wave/config", json={"history_seeds": 6})
+    assert settings()["wave_history_share"] == "0"
+    client.put("/api/wave/config", json={"history_share": 60})
     init_db()
-    assert settings()["wave_history_seeds"] == "6"  # Повторный запуск выбор не меняет.
+    assert settings()["wave_history_share"] == "60"  # Повторный запуск выбор не меняет.
+
+
+def test_upgrade_turns_song_count_into_share(client):
+    from soulqueue.db import init_db, settings
+    with connect() as db:
+        db.execute("INSERT INTO settings VALUES('wave_history_seeds','3')")
+        db.execute("PRAGMA user_version=3")
+    init_db()
+    assert settings()["wave_history_share"] == "30" and "wave_history_seeds" not in settings()
+
+
+def test_reserves_are_not_asked_about_every_seed(client, answers):
+    client.put("/api/wave/config", json={"artists": [f"Группа {n}" for n in range(30)]})
+    ask(client)
+    assert {name: answers["calls"].count(name) for name in sources.NAMES} == {
+        "yandex": 30, "deezer": 10, "listenbrainz": 10, "youtube": 30}
+    answers["calls"].clear()
+    ask(client, source="deezer")
+    assert answers["calls"] == ["deezer"] * 30  # Выбранный явно источник спрашивается обо всех.
 
 
 def test_navidrome_connection(client, monkeypatch):

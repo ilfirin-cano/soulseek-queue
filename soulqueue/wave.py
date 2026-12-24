@@ -20,10 +20,14 @@ PLAYLIST_ID = WAVE_PLAYLIST_ID
 PLAYLIST_NAME = "Моя волна"
 RESERVES = ("deezer", "listenbrainz", "youtube")
 LEVELS = ("known", "mixed", "rare")
-SEEDS = 10
+SEEDS = 30
+WORKERS = 10        # столько отправных точек опрашивается одновременно: первые ответы не ждут запросов обо всех остальных
+# Запас спрашивается не обо всех точках: Deezer тратит на каждую до 10 запросов, а ListenBrainz просит не спешить.
+RESERVE_SEEDS = {"deezer": 10, "listenbrainz": 10}
+HISTORY_SONGS = 500   # столько самых частых и столько же недавних песен читается из Navidrome
 ENOUGH = 8          # столько вариантов на одну отправную точку достаточно, чтобы не спрашивать запасные источники
 PER_ARTIST = 2
-DEADLINE = 25
+DEADLINE = 40
 RESERVE_WAIT = 8      # ради скорости медленный запасной источник пропускается
 MAX_FAILURES = 4      # столько сбоев подряд отключают источник на DOWN_SECONDS
 SHOWN_DAYS = 30
@@ -168,7 +172,7 @@ def forget_navidrome():
 
 
 def navidrome_history():
-    """Песни из недавних и частых альбомов и любимые песни Navidrome."""
+    """Самые частые, недавние и любимые песни Navidrome."""
     if not navidrome.configured():
         return []
     age = time.time() - navidrome_cache["at"]
@@ -188,37 +192,33 @@ def navidrome_history():
 def _read_navidrome():
     songs = {}
 
-    def call(method, **params):
-        return navidrome.navidrome_call(method, wait_seconds=4, **params)
-
     def add(song, bonus=0):
         artist, title = song.get("artist"), song.get("title")
         if not artist or not title:
             return
-        played = _date(str(song.get("played") or "")[:19].replace("T", " "))
+        played = _date(str(song.get("playDate") or song.get("played") or "")[:19].replace("T", " "))
         songs[track_key(artist, title)] = (artist, title, int(song.get("playCount") or 0) + bonus, played)
 
-    albums = {}
-    for kind in ("recent", "frequent"):
-        albums.update({album["id"]: album for album in call("getAlbumList2", type=kind, size=12).get("albumList2", {}).get("album") or []})
-    with ThreadPoolExecutor(8) as pool:
-        for album in pool.map(lambda key: call("getAlbum", id=key).get("album", {}), albums):
-            for song in album.get("song") or []:
-                if song.get("playCount"):
-                    add(song)
-    for song in call("getStarred2").get("starred2", {}).get("song") or []:
+    for song in navidrome.played_songs(HISTORY_SONGS):
+        add(song)
+    for song in navidrome.navidrome_call("getStarred2", wait_seconds=8).get("starred2", {}).get("song") or []:
         add(song, bonus=5)
     return list(songs.values())
 
 
 # Подбор
 
-def history_seeds():
-    return max(0, min(SEEDS, int(settings()["wave_history_seeds"])))
+def history_share():
+    """Доля отправных точек из прослушиваний, в процентах."""
+    return max(0, min(100, int(settings()["wave_history_share"])))
 
 
-def choose_seeds(history, names, from_history=6, count=SEEDS):
-    """Отправные точки: любимое, недавнее и случайное из истории, остальное — исполнители из списка."""
+def choose_seeds(history, names, share=60, count=SEEDS):
+    """Отправные точки: share процентов — частое, недавнее и случайное из истории, остальное — исполнители из списка.
+
+    Если одной части не хватает, список дополняет другая. Порядок случайный: при немедленном поиске
+    список может набраться раньше, чем ответят обо всех точках, и доля не должна от этого меняться.
+    """
     chosen, used = [], set()
 
     def take(artist, title):
@@ -226,19 +226,25 @@ def choose_seeds(history, names, from_history=6, count=SEEDS):
             used.add(norm(artist))
             chosen.append((artist, title))
 
-    if history and from_history:
-        wanted = from_history if names else count
-        best = sorted(history, key=lambda row: -row[2])[:100]
-        recent = sorted(history, key=lambda row: -row[3])[:100]
-        pools = [random.sample(rows, len(rows)) for rows in (best, recent, history[:5000])]
+    pools = []
+
+    def take_history(wanted):
         while len(chosen) < wanted and any(pools):
             for rows in pools:
                 if rows and len(chosen) < wanted:
                     take(*rows.pop()[:2])
+
+    if history and share:
+        best = sorted(history, key=lambda row: -row[2])[:100]
+        recent = sorted(history, key=lambda row: -row[3])[:100]
+        pools = [random.sample(rows, len(rows)) for rows in (best, recent, history[:5000])]
+        take_history(max(1, round(count * share / 100)))
     for name in random.sample(names, len(names)):
         if len(chosen) >= count:
             break
         take(name, "")
+    take_history(count)
+    random.shuffle(chosen)
     return chosen
 
 
@@ -254,6 +260,7 @@ class Job:
         self.log, self.active = [], {}
         # Для подбора с немедленным поиском: что уже передано в очередь и чем всё закончилось.
         self.items, self.done, self.error, self.result = [], False, None, None
+        self.reserve_left = dict(RESERVE_SEEDS)
         self.rows = {name: {"name": title, "asked": 0, "answered": 0, "tracks": 0, "error": None} for name, title in NAMES.items()}
 
     def seconds(self):
@@ -266,6 +273,14 @@ class Job:
     def begin(self, stage):
         self.stage = stage
         self.note(stage)
+
+    def may_ask(self, reserve):
+        """Можно ли спросить запасной источник ещё об одной отправной точке."""
+        with self.lock:
+            left = self.reserve_left.get(reserve, 1)
+            if reserve in self.reserve_left:
+                self.reserve_left[reserve] = left - 1
+        return left > 0
 
     def sources(self):
         return [dict(row) for row in self.rows.values() if row["asked"] or row["error"]]
@@ -351,7 +366,7 @@ def collect(seed, source, report, pool):
         return {source: report.ask(source, *seed)}
     found = {"yandex": report.ask("yandex", *seed)}
     if len(found["yandex"]) < ENOUGH:
-        tasks = {name: pool.submit(report.ask, name, *seed) for name in RESERVES}
+        tasks = {name: pool.submit(report.ask, name, *seed) for name in RESERVES if report.may_ask(name)}
         wait(tasks.values(), timeout=RESERVE_WAIT)
         found.update({name: task.result() for name, task in tasks.items() if task.done()})
     return found
@@ -504,6 +519,8 @@ def stream(tasks, keys, shown, level, limit, pool, send):
             count = min(share, limit - len(chosen))
             if count and not give(select(verified(best, pool), {}, count, [item for _, item in chosen])):
                 return chosen, len(chosen) + len(fresh()), late
+            if len(chosen) >= limit:
+                break  # Список полон: остальных спрашивать незачем.
     except LateAnswers:
         late = True
     left = fresh()
@@ -589,20 +606,20 @@ def run(job, options, download, epoch):
 def recommend(limit=25, level="known", source="auto", job_id=None, job=None, send=None):
     """Подобрать треки. Без send ничего не ищет в Soulseek и не ставит в очередь."""
     limit, level, source = checked(limit, level, source)
-    job, notes, count = job or start_job(job_id), [], history_seeds()
+    job, notes, share = job or start_job(job_id), [], history_share()
     job.begin("Читаю историю прослушиваний")
     with connect() as db:
         history = [tuple(row) for row in db.execute("SELECT artist,title,plays,last_played FROM wave_history ORDER BY plays DESC")]
     imported = len(history)
     try:
         # Ноль означает подбор только по списку исполнителей: прослушивания не читаются вовсе.
-        history = navidrome_history() + history if count else []
-        job.note(f"Песен в истории: Navidrome — {len(history) - imported}, из файла — {imported}" if count else "Прослушивания не учитываются")
+        history = navidrome_history() + history if share else []
+        job.note(f"Песен в истории: Navidrome — {len(history) - imported}, из файла — {imported}" if share else "Прослушивания не учитываются")
     except Exception as exc:
         log.warning("Could not read Navidrome history: %s", exc)
         notes.append(f"Историю Navidrome прочитать не удалось: {exc}")
         job.note(notes[-1])
-    seeds = choose_seeds(history, artists(), count)
+    seeds = choose_seeds(history, artists(), share)
     if not seeds:
         raise ValueError("Добавьте любимых исполнителей или загрузите историю прослушиваний.")
     if source != "auto":
@@ -610,7 +627,7 @@ def recommend(limit=25, level="known", source="auto", job_id=None, job=None, sen
             down.pop(source, None)
     job.note("Отталкиваюсь от: " + ", ".join(map(label, seeds)))
     job.begin("Спрашиваю источники о похожем")
-    outer, inner = ThreadPoolExecutor(SEEDS), ThreadPoolExecutor(24)
+    outer, inner = ThreadPoolExecutor(WORKERS), ThreadPoolExecutor(24)
     try:
         tasks = {outer.submit(collect, seed, source, job, inner): seed for seed in seeds}
         if send:

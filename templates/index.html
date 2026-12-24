@@ -89,8 +89,8 @@
     <details class="card lastfm-config" id="wave-config">
       <summary>Исполнители и история · <span id="wave-config-state"></span></summary>
       <label class="wave-artists">Любимые исполнители, по одному на строку<textarea id="wave-artists" spellcheck="false"></textarea></label>
-      <label class="wave-artists">Песен из прослушиваний на один подбор, от 0 до 10<input id="wave-history-seeds" type="number" min="0" max="10" value="6"></label>
-      <p class="form-note">От них ищется похожее, остальные отправные точки до 10 — исполнители из списка. 0 — подбирать только по списку исполнителей.</p>
+      <label class="wave-artists">Доля песен из прослушиваний, %<input id="wave-history-share" type="number" min="0" max="100" step="5" value="60"></label>
+      <p class="form-note" id="wave-share-note"></p>
       <div class="lastfm-buttons wave-buttons">
         <button class="secondary" type="button" id="wave-save">Сохранить</button>
         <button class="secondary" type="button" id="wave-import">Загрузить историю прослушиваний</button>

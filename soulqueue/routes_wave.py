@@ -15,23 +15,23 @@ log = logging.getLogger("soulqueue")
 def get_config():
     return jsonify(artists=wave.artists(), history=wave.history_size(), navidrome=navidrome.configured(),
                    navidrome_off=all(navidrome.connection()) and not navidrome.enabled(),
-                   history_seeds=wave.history_seeds(), seeds=wave.SEEDS,
+                   history_share=wave.history_share(), seeds=wave.SEEDS,
                    playlist_id=wave.PLAYLIST_ID, playlist_name=wave.PLAYLIST_NAME, running=wave.current_run())
 
 
 @bp.put("/api/wave/config")
 def put_config():
     body = json_body()
-    names, count = body.get("artists", wave.artists()), body.get("history_seeds", wave.history_seeds())
+    names, share = body.get("artists", wave.artists()), body.get("history_share", wave.history_share())
     if not isinstance(names, list):
         return jsonify(error="artists должен быть списком исполнителей."), 400
     try:
-        count = int(count)
-        if not 0 <= count <= wave.SEEDS:
-            raise ValueError(f"Из истории можно брать от 0 до {wave.SEEDS} песен.")
+        share = int(share)
+        if not 0 <= share <= 100:
+            raise ValueError("Доля песен из прослушиваний — от 0 до 100 процентов.")
         names = wave.save_artists(names)
-        save_settings({"wave_history_seeds": count})
-        return jsonify(artists=names, history_seeds=count)
+        save_settings({"wave_history_share": share})
+        return jsonify(artists=names, history_share=share)
     except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
 
