@@ -15,6 +15,8 @@ cleanup_pool = ThreadPoolExecutor(max_workers=2)
 active = 0
 stop_epoch = 0
 scheduler_last_error = None
+# Когда продолжатся поиски, придержанные ограничением частоты.
+search_resume_at = None
 scheduler_last_error_at = None
 scheduler_last_cycle_at = None
 scheduler_thread = None

@@ -1,6 +1,7 @@
 """Передача файлов в slskd, наблюдение за загрузками и смена источника."""
 import json
 import logging
+import threading
 import time
 
 import requests
@@ -9,7 +10,7 @@ from . import state
 from .config import WAVE_PLAYLIST_ID, DOWNLOADING, FINISHED, MAX_MOVE_ATTEMPTS, DOWNLOAD_DESTINATION_PATH, SLSKD_DOWNLOADS_PATH, sql_list
 from .db import connect, get_track, settings, update_track
 from .files import find_completed_file, move_completed_file
-from .matching import spare_file
+from .matching import quick_file, spare_file
 from .playlists import sync_navidrome_playlist
 from .slskd import api_request, cancel_race, cancel_transfer, flatten_transfer_files, quote, same_file
 
@@ -20,8 +21,13 @@ MISSING_SECONDS = 120
 QUICK_MOVE_ATTEMPTS = 5
 FAILED_STATES = ("failed", "errored", "cancelled", "timedout", "rejected", "aborted")
 missing_since = {}
-# Столько первых треков «Моей волны» берутся сжатыми и сразу у двух пиров.
-QUICK_START_TRACKS = 3
+start_lock = threading.Lock()
+# Пока не готовы первые READY_TRACKS треков «Моей волны», берутся сжатые файлы и качается не больше
+# START_DOWNLOADS сразу: иначе остальной список отнимает у первых треков канал.
+READY_TRACKS = 5
+START_DOWNLOADS = 6
+# Столько первых треков запрашивается сразу у двух пиров.
+RACE_TRACKS = 3
 # Начавшаяся передача считается слишком медленной, если за SLOW_AFTER секунд скорость ниже
 # SLOW_SPEED байт/с и до конца остаётся больше SLOW_REMAINING секунд.
 SLOW_AFTER, SLOW_SPEED, SLOW_REMAINING = 15, 50_000, 120
@@ -106,14 +112,45 @@ def replace_race(track_id, old, new):
         return db.execute("UPDATE tracks SET race=? WHERE id=? AND race=?", (new, track_id, old)).rowcount > 0
 
 
-def needs_quick_start(track, cfg):
-    """Первые скачиваемые треки «Моей волны»: музыка должна зазвучать как можно раньше."""
-    if not cfg["fast_search"] or track["playlist_id"] != WAVE_PLAYLIST_ID:
-        return False
+def start_progress(track):
+    """Сколько других треков того же списка скачано и сколько качается."""
     with connect() as db:
-        started = db.execute(f"""SELECT COUNT(*) FROM tracks WHERE batch_id=? AND id<>?
-            AND status IN {sql_list((*DOWNLOADING, "downloaded"))}""", (track["batch_id"], track["id"])).fetchone()[0]
-    return started < QUICK_START_TRACKS
+        return tuple(db.execute(f"""SELECT COALESCE(SUM(status='downloaded'),0), COALESCE(SUM(status IN {sql_list(DOWNLOADING)}),0)
+            FROM tracks WHERE batch_id=? AND id<>?""", (track["batch_id"], track["id"])).fetchone())
+
+
+def needs_quick_start(track, cfg):
+    """Первые треки «Моей волны»: музыка должна зазвучать как можно раньше."""
+    return cfg["fast_search"] and track["playlist_id"] == WAVE_PLAYLIST_ID and start_progress(track)[0] < READY_TRACKS
+
+
+def start_download(track_id):
+    """Начать скачивание найденного или придержать его, пока качаются первые треки «Моей волны»."""
+    with start_lock:
+        track, cfg = get_track(track_id), settings()
+        if not track or track["status"] != "found":
+            return False
+        if needs_quick_start(track, cfg):
+            ready, active = start_progress(track)
+            if active >= START_DOWNLOADS:
+                update_track(track_id, only_status=("found",), result="Найдено · скачивание начнётся после первых треков волны")
+                return False
+            # Сжатый файл выбирается только теперь: придержанные треки качаются уже в обычном качестве.
+            ranked = parsed(track["candidates"])
+            score = next((item["score"] for item in ranked if (item["username"], item["filename"]) == source_of(track)), 1)
+            quick = quick_file(ranked, score - 0.05)
+            race = quick_file(ranked, quick["score"] - 0.05, (quick["username"],)) if quick and ready + active < RACE_TRACKS else None
+            return schedule_download(track_id, quick, race=race)
+        return schedule_download(track_id)
+
+
+def release_held():
+    """Начать придержанные скачивания, когда освободилось место или первые треки готовы."""
+    with connect() as db:
+        held = db.execute("SELECT id FROM tracks WHERE status='found' AND download_enabled=1 AND playlist_id=? ORDER BY updated",
+                          (WAVE_PLAYLIST_ID,)).fetchall()
+    for row in held:
+        start_download(row["id"])
 
 
 def submit_enqueue(track_id):
@@ -321,6 +358,7 @@ def replace_slow(track, transfer, cfg, elapsed):
 
 
 def poll_transfers():
+    release_held()
     with connect() as db:
         marks = ",".join("?" for _ in DOWNLOADING)
         pending = db.execute(f"SELECT * FROM tracks WHERE status IN ({marks})", DOWNLOADING).fetchall()

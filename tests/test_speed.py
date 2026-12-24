@@ -93,6 +93,7 @@ def test_held_back_searches_stay_queued(client, add_track, monkeypatch):
     db.save_settings({"concurrency": 8})
     assert searches.claim_tracks() == ["t0", "t1"]
     assert 0 < searches.budget_wait <= 100 and get_track("t2")["status"] == "queued"
+    assert 0 < client.get("/api/tracks/summary").json["search_wait"] <= 100
 
 
 def test_wave_goes_before_old_queue(client, add_track):
@@ -195,7 +196,7 @@ def test_deleting_track_cancels_both(race, slskd, client):
 
 
 def test_race_is_only_for_first_wave_tracks(client, slskd, add_track):
-    for index in range(3):
+    for index in range(5):
         add_track(f"d{index}", status="downloaded", playlist_id="my_wave")
     add_track("later", status="claimed", playlist_id="my_wave")
     add_track("other", status="claimed", batch_id="x")
@@ -203,6 +204,41 @@ def test_race_is_only_for_first_wave_tracks(client, slskd, add_track):
     for key in ("later", "other"):
         searches.process_track(key)
         assert (get_track(key)["username"], get_track(key)["race"]) == ("a", None)
+
+
+def test_rest_of_wave_waits_for_first_tracks(client, slskd, add_track):
+    for index in range(6):
+        add_track(f"a{index}", status="downloading", playlist_id="my_wave", username="p", filename=f"{index}.mp3", download_id=str(index))
+    slskd.transfers = [{"username": "p", "id": str(index), "filename": f"{index}.mp3", "state": "InProgress"} for index in range(6)]
+    add_track(status="claimed", playlist_id="my_wave")
+    slskd.responses = [peer("a", FLAC), *(peer(f"f{index}", FLAC) for index in range(25)), peer("b", speed=3_000_000)]
+    searches.process_track("t")
+    downloads.poll_transfers()
+    assert get_track("t")["status"] == "found"
+    db.update_track("a0", status="downloaded")
+    downloads.poll_transfers()
+    # Место освободилось раньше, чем готовы пять треков: берётся сжатый файл.
+    assert (get_track("t")["status"], get_track("t")["username"]) == ("download_queued", "b")
+
+
+def test_held_tracks_keep_usual_quality_after_start(client, add_track):
+    for index in range(5):
+        add_track(f"d{index}", status="downloaded", playlist_id="my_wave")
+    for index in range(7):
+        add_track(f"a{index}", status="downloading", playlist_id="my_wave")
+    add_track(status="found", playlist_id="my_wave", username="a", filename=FLAC,
+              candidates=json.dumps([candidate("a", FLAC), candidate("b")]))
+    add_track("search-only", status="found", download_enabled=0, playlist_id="my_wave", username="a", filename=FLAC)
+    downloads.release_held()
+    assert (get_track("t")["status"], get_track("t")["filename"]) == ("download_queued", FLAC)
+    assert get_track("search-only")["status"] == "found"
+
+
+def test_repeat_does_not_wait_for_downloads(client, add_track):
+    for index, status in enumerate(("downloading", "download_queued", "download_queuing", "found")):
+        add_track(f"t{index}", status=status)
+    add_track("missed", status="retry_wait", **{"pass": 2})
+    assert searches.claim_tracks() == ["missed"]
 
 
 def test_late_file_is_moved_quickly(client, add_track, base):

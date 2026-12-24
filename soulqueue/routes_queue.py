@@ -77,6 +77,7 @@ def tracks_summary():
         groups={name: sum(counts.get(status, 0) for status in statuses) for name, statuses in STATUS_GROUPS.items()},
         first_pass_seconds=round(times["first_pass"] + times["running_first"], 1),
         search_seconds=round(times["total"] + times["running"], 1),
+        search_wait=round(max(0, (state.search_resume_at or 0) - now)),
         paused=state.pause_event.is_set(), slskd_error=state.slskd_error)
 
 

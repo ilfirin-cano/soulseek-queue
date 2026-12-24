@@ -210,7 +210,7 @@ function renderSummary(summary) {
     button.setAttribute('aria-pressed', String(key === group));
   }
   $('#control-button').textContent = paused ? 'Возобновить поиск' : 'Остановить поиск';
-  $('#queue-times').textContent = [paused && 'Поиск остановлен', summary.search_seconds && `Время поиска: ${formatSeconds(summary.search_seconds)}, первый проход ${formatSeconds(summary.first_pass_seconds)}`].filter(Boolean).join(' · ');
+  $('#queue-times').textContent = [paused && 'Поиск остановлен', !paused && summary.search_wait > 0 && `Новые поиски через ${formatSeconds(summary.search_wait)}: слишком частые Soulseek блокирует`, summary.search_seconds && `Время поиска: ${formatSeconds(summary.search_seconds)}, первый проход ${formatSeconds(summary.first_pass_seconds)}`].filter(Boolean).join(' · ');
   const {found, not_found: missed, failed} = summary.groups;
   const button = (id, count, text) => { $(id).hidden = !count; $(id).textContent = `${text} · ${count}`; };
   button('#start-staged-button', summary.staged, 'Запустить отложенные');

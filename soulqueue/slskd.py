@@ -118,7 +118,7 @@ class SearchBudget:
     def __init__(self, limit, seconds):
         self.limit, self.seconds = limit, seconds
         # Запас для первых треков нового списка: длинная очередь его не занимает.
-        self.common_limit = max(1, limit - limit // 4)
+        self.common_limit = max(1, limit - min(5, limit // 4))
         self.times, self.lock = [], threading.Lock()
 
     def take(self, urgent=False):

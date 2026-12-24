@@ -156,14 +156,18 @@ def confident_file(ranked, threshold):
                  and (item["bitrate"] or 192) >= 192), None)
 
 
-def quick_file(ranked, threshold, exclude_users=()):
-    """Сжатый файл хорошего качества у самого быстрого свободного пира, если совпадение не хуже лучшего."""
+def quick_options(ranked, threshold, exclude_users=()):
+    """Сжатые файлы хорошего качества у свободных пиров, если совпадение не хуже лучшего; самые быстрые первыми."""
     closest = max((item["score"] for item in ranked), default=0)
     minimum = max(threshold, closest - 0.05)
     options = [item for item in ranked if item["score"] >= minimum and item["free_slot"]
                and (item["bitrate"] or 0) >= 256 and item["username"] not in exclude_users
                and os.path.splitext(item["filename"])[1].lower() not in LOSSLESS_EXTS]
-    return max(options, key=lambda item: item.get("speed") or 0, default=None)
+    return sorted(options, key=lambda item: -(item.get("speed") or 0))
+
+
+def quick_file(ranked, threshold, exclude_users=()):
+    return next(iter(quick_options(ranked, threshold, exclude_users)), None)
 
 
 def spare_file(ranked, current, attempted, threshold, quick=False):

@@ -7,8 +7,8 @@ import uuid
 from . import state
 from .config import RUNNING_SEARCHES, WAVE_PLAYLIST_ID, sql_list
 from .db import connect, get_track, settings, update_track
-from .downloads import candidate_fields, needs_quick_start, schedule_download
-from .matching import choose_file, confident_file, quick_file, rank_files
+from .downloads import candidate_fields, start_download
+from .matching import choose_file, confident_file, quick_options, rank_files
 from .slskd import api_request, search_budget, search_responses, stop_search
 
 log = logging.getLogger("soulqueue")
@@ -23,6 +23,12 @@ budget_wait = None
 def _stopped_since(epoch):
     with state.lock:
         return state.stop_epoch != epoch
+
+
+def kept_files(ranked):
+    """Лучшие файлы и несколько быстрых сжатых: они нужны для начала «Моей волны», но могли не попасть в лучшие."""
+    kept = ranked[:KEPT_CANDIDATES]
+    return kept + [item for item in quick_options(ranked, 0)[:5] if item not in kept]
 
 
 def process_track(track_id):
@@ -114,13 +120,8 @@ def process_track(track_id):
             back_to_queue()
             return
 
-        race = None
-        if track["download_enabled"] and needs_quick_start(track, cfg):
-            quick = quick_file(ranked, max(threshold / 100, best["score"] - 0.05 if best else 0))
-            if quick:
-                best, race = quick, quick_file(ranked, quick["score"] - 0.05, (quick["username"],))
         best = best or choose_file(ranked, threshold / 100)
-        candidates = json.dumps(ranked[:KEPT_CANDIDATES], ensure_ascii=False)
+        candidates = json.dumps(kept_files(ranked), ensure_ascii=False)
         file_count = sum(len(peer.get("files") or []) for peer in responses if isinstance(peer, dict))
         summary = f"Ответили пользователей: {len(responses)} · файлов: {file_count} · похожих: {len(ranked)} · {search_state}"
         if not best:
@@ -136,7 +137,7 @@ def process_track(track_id):
         update_track(track_id, status="found", candidates=candidates, **candidate_fields(best), **timing(),
                      result=f"{summary} · совпадение {best['score']:.0%} (порог {threshold}%)")
         if track["download_enabled"]:
-            schedule_download(track_id, race=race)
+            start_download(track_id)
     except Exception as exc:
         log.exception("Search failed for %s", track_id)
         update_track(track_id, status="error", error=str(exc)[:400], search_started_at=None, search_id=None)
@@ -180,11 +181,11 @@ def claim_tracks():
                 rows = rows or ready[:max(0, cfg["concurrency"] - running)]
                 if not ready and running == 0:
                     rows = db.execute("SELECT id,batch_id,pass FROM tracks WHERE status='sequential_queued' AND pass=3 ORDER BY created LIMIT 1").fetchall()
-                claimed, budget_wait = [], None
+                claimed, budget_wait, state.search_resume_at = [], None, None
                 for row in rows:
                     wait = search_budget.take(urgent=row["pass"] == 1 and row["id"] in first_tracks(row["batch_id"]))
                     if wait:
-                        budget_wait = wait
+                        budget_wait, state.search_resume_at = wait, time.time() + wait
                         break
                     db.execute("UPDATE tracks SET status='claimed',updated=? WHERE id=?", (time.time(), row["id"]))
                     claimed.append(row["id"])
