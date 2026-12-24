@@ -16,7 +16,7 @@ def get_config():
     return jsonify(artists=wave.artists(), history=wave.history_size(), navidrome=navidrome.configured(),
                    navidrome_off=all(navidrome.connection()) and not navidrome.enabled(),
                    history_seeds=wave.history_seeds(), seeds=wave.SEEDS,
-                   playlist_id=wave.PLAYLIST_ID, playlist_name=wave.PLAYLIST_NAME)
+                   playlist_id=wave.PLAYLIST_ID, playlist_name=wave.PLAYLIST_NAME, running=wave.current_run())
 
 
 @bp.put("/api/wave/config")
@@ -71,6 +71,18 @@ def recommendations():
     except Exception:
         log.exception("Wave failed")
         return jsonify(error="Не удалось подобрать треки. Подробности — в журнале приложения."), 500
+
+
+@bp.post("/api/wave/start")
+def start():
+    """Подбирать и сразу искать: первые треки уходят в Soulseek, пока остальные ещё подбираются."""
+    body = json_body()
+    try:
+        job, started = wave.start(body.get("limit", 25), str(body.get("level", "known")), str(body.get("source", "auto")),
+                                  bool(body.get("download", True)), str(body.get("job") or "")[:64])
+    except (TypeError, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(job=job, started=started, playlist_id=wave.PLAYLIST_ID, playlist_name=wave.PLAYLIST_NAME), 202
 
 
 @bp.get("/api/wave/progress/<job_id>")

@@ -108,8 +108,11 @@ def library_file(relative):
     return None
 
 
-def queue_recommendations(items, start=True, download=True):
-    """Добавить рекомендации или строки пользователя (line) в очередь, связав их с плейлистом."""
+def queue_recommendations(items, start=True, download=True, batch=None):
+    """Добавить рекомендации или строки пользователя (line) в очередь, связав их с плейлистом.
+
+    batch — (номер, время) списка, который пополняется частями: для очереди это один список.
+    """
     valid = []
     for item in items:
         if item.get("line"):
@@ -121,8 +124,7 @@ def queue_recommendations(items, start=True, download=True):
             valid.append((item, f"{artist} - {title}" if title else artist))
     if not valid:
         return {"added": 0, "skipped": 0, "resumed": False, "staged": not start}
-    now = time.time()
-    batch_id = str(uuid.uuid4())
+    batch_id, now = batch or (str(uuid.uuid4()), time.time())
     status = "queued" if start else "staged"
     resumed = state.pause_event.is_set() and start
     added = skipped = 0

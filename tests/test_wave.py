@@ -14,6 +14,7 @@ def clean():
     for store in (sources.cache, wave.down, wave.failures):
         store.clear()
     wave.forget_navidrome()
+    wave.running.clear()
 
 
 def song(artist, title, popularity=None, **extra):
@@ -426,3 +427,89 @@ def test_requests_do_not_share_cookies(client):
         server.shutdown()
         server.server_close()
     assert seen == [None] * 3
+
+
+def pause():
+    threading.Event().wait(.01)  # time.sleep в тестах отключён
+
+
+def finished(client, job):
+    for _ in range(300):
+        state = client.get(f"/api/wave/progress/{job}").json
+        if state.get("done"):
+            return state
+        pause()
+    raise AssertionError("подбор не закончился")
+
+
+@pytest.fixture
+def slow_seeds(client, monkeypatch):
+    """Каждая отправная точка отвечает, только когда разрешит тест."""
+    client.put("/api/wave/config", json={"artists": ["Первый", "Второй"]})
+    gates = {name: threading.Event() for name in ("Первый", "Второй")}
+
+    def similar(source, artist, title, pick):
+        assert gates[artist].wait(5)
+        return [song(f"{artist}-{n}", f"Песня {n}", n) for n in range(10)]
+    monkeypatch.setattr(sources, "similar", similar)
+    yield gates
+    for gate in gates.values():
+        gate.set()
+
+
+def queued(client, count):
+    for _ in range(300):
+        rows = client.get("/api/tracks").json
+        if len(rows) >= count:
+            return rows
+        pause()
+    raise AssertionError(f"в очереди {len(rows)}")
+
+
+def test_first_answers_are_queued_before_the_rest(client, slow_seeds):
+    reply = client.post("/api/wave/start", json={"limit": 6, "source": "yandex"})
+    job = reply.json["job"]
+    assert reply.status_code == 202 and reply.json["started"]
+    slow_seeds["Первый"].set()
+    rows = queued(client, 3)
+    assert len(rows) == 3 and all(row["title"].startswith("Первый") and row["download_enabled"] for row in rows)
+    again = client.post("/api/wave/start", json={})
+    assert (again.json["job"], again.json["started"]) == (job, False)
+    assert client.get("/api/wave/config").json["running"] == job
+    slow_seeds["Второй"].set()
+    state = finished(client, job)
+    assert len(state["items"]) == 6 and state["result"]["seconds"] >= 0 and not state["error"]
+    with connect() as db:
+        batches = db.execute("SELECT DISTINCT batch_id,created FROM tracks WHERE playlist_id='my_wave'").fetchall()
+        assert len(batches) == 1  # Для очереди это один список: «Ускорить начало» действует один раз.
+        assert db.execute("SELECT COUNT(*) FROM recommendation_items").fetchone()[0] == 6
+        assert db.execute("SELECT COUNT(*) FROM wave_shown").fetchone()[0] == 6
+    assert client.get("/api/wave/config").json["running"] is None
+
+
+def test_search_only_and_shortage_is_filled_from_other_seeds(client, answers):
+    client.put("/api/wave/config", json={"artists": ["А", "Б", "В"]})
+    answers["yandex"] = [song(f"Группа {n}", f"Песня {n}") for n in range(8)] + [song("Группа 1", f"Ещё {n}") for n in range(5)]
+    job = client.post("/api/wave/start", json={"limit": 9, "source": "yandex", "download": False}).json["job"]
+    state = finished(client, job)
+    names = [item["artist"] for item in state["items"]]
+    assert len(names) == 9 and max(names.count(name) for name in names) == 2
+    assert {row["download_enabled"] for row in client.get("/api/tracks").json} == {0}
+
+
+def test_stopping_queue_stops_the_run(client, slow_seeds):
+    job = client.post("/api/wave/start", json={"limit": 6, "source": "yandex"}).json["job"]
+    slow_seeds["Первый"].set()
+    queued(client, 3)
+    client.post("/api/tracks/stop-clear")
+    slow_seeds["Второй"].set()
+    finished(client, job)
+    assert client.get("/api/tracks").json == [] and client.get("/api/control").json["paused"]
+
+
+def test_run_errors_are_reported(client, answers):
+    assert client.post("/api/wave/start", json={"level": "x"}).status_code == 400
+    client.put("/api/wave/config", json={"artists": []})
+    state = finished(client, client.post("/api/wave/start", json={}).json["job"])
+    assert "исполнителей" in state["error"]
+    assert client.get("/api/wave/config").json["running"] is None

@@ -499,6 +499,7 @@ async function loadWaveConfig() {
   $('#wave-clear').hidden = !config.history;
   $('#wave-navidrome').textContent = config.navidrome
     ? 'Недавние, частые и любимые песни из Navidrome учитываются сами.' : config.navidrome_off ? 'Navidrome временно выключен, его прослушивания не учитываются.' : 'Navidrome не подключён, его прослушивания не учитываются.';
+  if (config.running && !waveBusy) followRun(config.running);
   $('#wave-navidrome-open').textContent = config.navidrome || config.navidrome_off ? 'Настройки подключения' : 'Подключить Navidrome';
 }
 function waveMessage(text) {
@@ -543,6 +544,80 @@ function showWaveProgress({stage = 'Начинаю', seconds = 0, active = [], s
   $('#wave-counts').innerHTML = sources.map(row => `<li>${esc(row.name)}: ${row.asked ? `ответов ${row.answered} из ${row.asked}, вариантов ${row.tracks}` : ''}${row.error ? `${row.asked ? ' · ' : ''}${esc(row.error)}` : ''}</li>`).join('');
   $('#wave-active').innerHTML = active.slice(0, 6).map(text => `<li>${esc(text)}</li>`).join('') + (active.length > 6 ? `<li>и ещё ${active.length - 6}</li>` : '');
 }
+function resetWave() {
+  $('#wave-block').hidden = $('#wave-message').hidden = $('#wave-log').hidden = $('#wave-run').hidden = true;
+  $('#wave-sources').textContent = '';
+  $('#wave-progress').hidden = false;
+  showWaveProgress({});
+}
+/* Пока идёт один подбор, другой не начинаем. */
+let waveBusy = false;
+function setWaveBusy(busy) {
+  waveBusy = busy;
+  for (const id of ['wave-load', 'wave-start-find', 'wave-start-download', 'wave-forget']) $(`#${id}`).disabled = busy;
+}
+function showWaveReport(result) {
+  $('#wave-log').hidden = false;
+  $('#wave-log summary').textContent = `Как подбиралось · ${result.seconds.toFixed(1)} с`;
+  $('#wave-log ol').innerHTML = result.log.map(line => `<li>${line.at.toFixed(1)} с · ${esc(line.text)}</li>`).join('');
+  $('#wave-sources').textContent = [
+    ...result.sources.map(source => source.tracks ? `${source.name}: ${tracksWord(source.tracks)}${source.error ? ', были сбои' : ''}` : source.error),
+    ...result.notes].join(' · ');
+}
+const waveRow = (item, box = '') => `<${box ? 'label' : 'div'} class="recommendation-row">${box}
+  <span>${esc(`${item.artist} — ${item.title}`)}</span><span class="recommendation-source">${esc(item.source)}</span>
+  ${/^https?:/.test(item.url || '') ? `<a href="${esc(item.url)}" target="_blank" rel="noopener">Слушать ↗</a>` : ''}</${box ? 'label' : 'div'}>`;
+const waveOptions = () => ({limit: $('#wave-limit').value, level: $('#wave-level').value, source: $('#wave-source').value});
+/* Подбор с немедленным поиском идёт на сервере; страница только показывает его, в том числе после перезагрузки. */
+async function followRun(job) {
+  setWaveBusy(true);
+  resetWave();
+  let shown = 0, silent = 0;
+  try {
+    while (true) {
+      const run = await api(`/api/wave/progress/${job}`).catch(() => ({}));
+      silent = run.stage ? 0 : silent + 1;
+      if (silent > 20) return waveMessage('Не удалось узнать ход подбора. Отправленные треки видны в очереди.');
+      if (run.stage) {
+        showWaveProgress(run);
+        if (run.items.length !== shown) {
+          shown = run.items.length;
+          $('#wave-run').hidden = false;
+          $('#wave-run-caption').textContent = `Отправлено на поиск: ${tracksWord(shown)}`;
+          $('#wave-run-items').innerHTML = run.items.map(item => waveRow(item)).join('');
+        }
+        if (run.done) {
+          if (run.result) showWaveReport(run.result);
+          if (run.error) waveMessage(run.error);
+          else if (!shown) waveMessage('Источники не дали новых треков. Попробуйте другой источник или добавьте исполнителей.');
+          return;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+  } finally {
+    $('#wave-progress').hidden = true;
+    setWaveBusy(false);
+  }
+}
+const startWave = download => async () => {
+  setWaveBusy(true);
+  try {
+    const {job, started} = await api('/api/wave/start', {method: 'POST', body: {...waveOptions(), download}});
+    if (!started) toast('Подбор уже идёт, показываю его');
+    await followRun(job);
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    setWaveBusy(false);
+  }
+};
+$('#wave-start-find').onclick = startWave(false);
+$('#wave-start-download').onclick = startWave(true);
+$('#wave-run-open').onclick = event => act(event.currentTarget, async () => {
+  openTab('playlists');
+  await openPlaylist(wavePlaylist.playlist_id);
+});
 async function followWave(job, running) {
   while (running()) {
     const state = await api(`/api/wave/progress/${job}`).catch(() => ({}));
@@ -552,34 +627,26 @@ async function followWave(job, running) {
 }
 $('#wave-form').onsubmit = event => {
   event.preventDefault();
-  $('#wave-block').hidden = $('#wave-message').hidden = $('#wave-log').hidden = true;
-  $('#wave-sources').textContent = '';
-  $('#wave-progress').hidden = false;
-  showWaveProgress({});
-  act($('#wave-load'), async () => {
+  if (waveBusy) return;
+  resetWave();
+  setWaveBusy(true);
+  act(null, async () => {
     let result, running = true;
     const job = `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
     followWave(job, () => running);
     try {
-      result = await api('/api/wave/recommendations', {method: 'POST', body: {
-        limit: $('#wave-limit').value, level: $('#wave-level').value, source: $('#wave-source').value, job}});
+      result = await api('/api/wave/recommendations', {method: 'POST', body: {...waveOptions(), job}});
     } catch (error) {
       return waveMessage(error.message);
     } finally {
       running = false;
       $('#wave-progress').hidden = true;
+      setWaveBusy(false);
     }
-    $('#wave-log').hidden = false;
-    $('#wave-log summary').textContent = `Как подбиралось · ${result.seconds.toFixed(1)} с`;
-    $('#wave-log ol').innerHTML = result.log.map(line => `<li>${line.at.toFixed(1)} с · ${esc(line.text)}</li>`).join('');
+    showWaveReport(result);
     wave = result.items;
-    $('#wave-sources').textContent = [
-      ...result.sources.map(source => source.tracks ? `${source.name}: ${tracksWord(source.tracks)}${source.error ? ', были сбои' : ''}` : source.error),
-      ...result.notes].join(' · ');
     if (!wave.length) return waveMessage('Источники не дали новых треков. Попробуйте другой источник или добавьте исполнителей.');
-    $('#wave-results').innerHTML = wave.map((item, index) => `<label class="recommendation-row"><input type="checkbox" data-index="${index}" checked>
-      <span>${esc(`${item.artist} — ${item.title}`)}</span><span class="recommendation-source">${esc(item.source)}</span>
-      ${/^https?:/.test(item.url || '') ? `<a href="${esc(item.url)}" target="_blank" rel="noopener">Слушать ↗</a>` : ''}</label>`).join('');
+    $('#wave-results').innerHTML = wave.map((item, index) => waveRow(item, `<input type="checkbox" data-index="${index}" checked>`)).join('');
     waveSelectionChanged();
     waveMessage('');
   });

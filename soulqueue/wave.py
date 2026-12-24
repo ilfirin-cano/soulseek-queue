@@ -7,9 +7,10 @@ import random
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, wait
+import uuid
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as LateAnswers, as_completed, wait
 
-from . import navidrome, wave_sources
+from . import navidrome, playlists, state, wave_sources
 from .config import WAVE_PLAYLIST_ID
 from .db import connect, save_settings, settings
 from .wave_sources import NAMES, SourceError, norm, track_key
@@ -251,6 +252,8 @@ class Job:
     def __init__(self):
         self.lock, self.started, self.stage = threading.Lock(), time.monotonic(), "Начинаю"
         self.log, self.active = [], {}
+        # Для подбора с немедленным поиском: что уже передано в очередь и чем всё закончилось.
+        self.items, self.done, self.error, self.result = [], False, None, None
         self.rows = {name: {"name": title, "asked": 0, "answered": 0, "tracks": 0, "error": None} for name, title in NAMES.items()}
 
     def seconds(self):
@@ -270,7 +273,8 @@ class Job:
     def snapshot(self):
         with self.lock:
             return {"stage": self.stage, "seconds": self.seconds(), "active": list(self.active.values()),
-                    "sources": self.sources(), "log": list(self.log)}
+                    "sources": self.sources(), "log": list(self.log), "items": list(self.items),
+                    "done": self.done, "error": self.error, "result": self.result}
 
     def fail(self, source, seed, reason):
         with self.lock:
@@ -408,9 +412,15 @@ def forget():
     return {"shown": len(shown), "owned": len(owned)}
 
 
-def select(merged, shown, limit):
-    """Набрать список по кругу между отправными точками, не больше PER_ARTIST песен исполнителя."""
+def select(merged, shown, limit, before=()):
+    """Набрать список по кругу между отправными точками, не больше PER_ARTIST песен исполнителя.
+
+    before — уже выбранные треки: их исполнители тоже считаются.
+    """
     chosen, per_artist = [], {}
+    for item in before:
+        artist = norm(item["artist"])
+        per_artist[artist] = per_artist.get(artist, 0) + 1
 
     def fill(candidates):
         lanes = {}
@@ -438,9 +448,9 @@ def select(merged, shown, limit):
     return chosen
 
 
-def verified(merged, pool):
+def verified(merged, pool, most=80):
     """Проверить по каталогу лучшие треки, известные только YouTube: там много случайных роликов."""
-    doubtful = sorted((pair for pair in merged.items() if pair[1].get("check")), key=lambda pair: -pair[1]["score"])[:80]
+    doubtful = sorted((pair for pair in merged.items() if pair[1].get("check")), key=lambda pair: -pair[1]["score"])[:most]
     if not doubtful:
         return merged
 
@@ -453,14 +463,133 @@ def verified(merged, pool):
     return {key: item for key, item in merged.items() if not item.get("check") or key in good}
 
 
-def recommend(limit=25, level="known", source="auto", job_id=None):
-    """Подобрать треки. Ничего не ищет в Soulseek и не ставит в очередь."""
+def described(item):
+    """Трек в том виде, в каком его получают интерфейс и плейлист."""
+    seed = " — ".join(part for part in item["seeds"][0] if part)
+    return {"artist": item["artist"], "title": item["title"], "match": None, "url": item["url"],
+            "source": f"Похоже на {seed} · {', '.join(NAMES[name] for name in item['sources'])}"}
+
+
+def remember_shown(chosen):
+    now = time.time()
+    with connect() as db:
+        db.execute("DELETE FROM wave_shown WHERE shown<?", (now - SHOWN_DAYS * 86400,))
+        db.executemany("INSERT INTO wave_shown(key,shown) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET shown=excluded.shown",
+                       [(key, now) for key, _ in chosen])
+
+
+def stream(tasks, keys, shown, level, limit, pool, send):
+    """Отдавать треки в send, как только ответили об очередной отправной точке, не дожидаясь остальных.
+
+    От каждой точки сразу берётся равная доля списка, недобранное добавляется в конце из всех ответов.
+    Вернуть (выбранное, число вариантов, были ли опоздавшие). Если send вернул False, подбор прекращается.
+    """
+    share, results, chosen, late = -(-limit // len(tasks)), [], [], False
+
+    def fresh():
+        taken = {key for key, _ in chosen}
+        return {key: item for key, item in rank(results, level).items() if key not in keys and key not in taken}
+
+    def give(pairs):
+        chosen.extend(pairs)
+        return not pairs or send([item for _, item in pairs])
+
+    try:
+        for task in as_completed(tasks, timeout=DEADLINE):
+            seed = tasks[task]
+            results.append((seed, task.result()))
+            mine = [(key, item) for key, item in fresh().items() if seed in item["seeds"] and key not in shown]
+            # Проверять все варианты долго: хватит лучших с запасом.
+            best = dict(sorted(mine, key=lambda pair: -pair[1]["score"])[:share * 4])
+            count = min(share, limit - len(chosen))
+            if count and not give(select(verified(best, pool), {}, count, [item for _, item in chosen])):
+                return chosen, len(chosen) + len(fresh()), late
+    except LateAnswers:
+        late = True
+    left = fresh()
+    total = len(chosen) + len(left)
+    if len(chosen) < limit:
+        give(select(verified(left, pool), shown, limit - len(chosen), [item for _, item in chosen]))
+    return chosen, total, late
+
+
+def checked(limit, level, source):
     if level not in LEVELS:
         raise ValueError("Неизвестная настройка известности.")
     if source != "auto" and source not in NAMES:
         raise ValueError("Неизвестный источник.")
-    limit = max(1, min(50, int(limit)))
-    job, notes, count = start_job(job_id), [], history_seeds()
+    return max(1, min(50, int(limit))), level, source
+
+
+running, running_lock = {}, threading.Lock()
+
+
+def current_run():
+    """Номер подбора с поиском, который идёт сейчас, или None."""
+    with running_lock:
+        return running.get("key")
+
+
+def start(limit=25, level="known", source="auto", download=True, job_id=None):
+    """Подбирать в фоне и сразу отправлять найденное в очередь. Вернуть (номер, новый ли это подбор).
+
+    Повторная команда во время подбора не запускает второй: плеер может прислать её несколько раз.
+    """
+    options = checked(limit, level, source)
+    with running_lock:
+        if running:
+            return running["key"], False
+        key = job_id or uuid.uuid4().hex
+        running["key"] = key
+    try:
+        with state.lock:
+            epoch = state.stop_epoch
+        threading.Thread(target=run, args=(start_job(key), options, download, epoch), daemon=True).start()
+    except Exception:
+        with running_lock:
+            running.clear()
+        raise
+    return key, True
+
+
+def run(job, options, download, epoch):
+    batch = (str(uuid.uuid4()), time.time())
+
+    def send(items):
+        with state.lock:
+            stopped = state.stop_epoch != epoch
+        if stopped:
+            job.note("Поиск остановлен, подбор прекращён")
+            return False
+        items = [described(item) for item in items]
+        name = playlists.unique_playlist_name(PLAYLIST_NAME, PLAYLIST_ID)
+        # Плейлист хранит весь текущий список, поэтому каждый раз записывается вместе с уже переданным.
+        stored = playlists.store_recommendation_playlist([*job.items, *items], PLAYLIST_ID, name, "wave")
+        playlists.queue_recommendations(stored[-len(items):], download=download, batch=batch)
+        with job.lock:
+            job.items.extend(items)
+        job.note(f"Отправлено на поиск: {', '.join(label((item['artist'], item['title'])) for item in items)}")
+        return True
+
+    try:
+        result = recommend(*options, job=job, send=send)
+        result.pop("items")
+        job.result = result
+    except ValueError as exc:
+        job.error = str(exc)
+    except Exception:
+        log.exception("Wave run failed")
+        job.error = "Не удалось подобрать треки. Подробности — в журнале приложения."
+    finally:
+        with running_lock:
+            running.clear()
+        job.done = True
+
+
+def recommend(limit=25, level="known", source="auto", job_id=None, job=None, send=None):
+    """Подобрать треки. Без send ничего не ищет в Soulseek и не ставит в очередь."""
+    limit, level, source = checked(limit, level, source)
+    job, notes, count = job or start_job(job_id), [], history_seeds()
     job.begin("Читаю историю прослушиваний")
     with connect() as db:
         history = [tuple(row) for row in db.execute("SELECT artist,title,plays,last_played FROM wave_history ORDER BY plays DESC")]
@@ -484,32 +613,29 @@ def recommend(limit=25, level="known", source="auto", job_id=None):
     outer, inner = ThreadPoolExecutor(SEEDS), ThreadPoolExecutor(24)
     try:
         tasks = {outer.submit(collect, seed, source, job, inner): seed for seed in seeds}
-        done, late = wait(tasks, timeout=DEADLINE)
-        results = [(tasks[task], task.result()) for task in tasks if task in done]
+        if send:
+            chosen, total, late = stream(tasks, *excluded_keys(history), level, limit, inner, send)
+        else:
+            done, late = wait(tasks, timeout=DEADLINE)
+            results = [(tasks[task], task.result()) for task in tasks if task in done]
+            keys, shown = excluded_keys(history)
+            merged = {key: item for key, item in rank(results, level).items() if key not in keys}
+            doubtful = sum(bool(item.get("check")) for item in merged.values())
+            if doubtful:
+                job.begin(f"Сверяю ролики YouTube с каталогом Deezer: {min(doubtful, 80)}")
+            merged = verified(merged, inner)
+            total = len(merged)
         if late:
             notes.append("Часть источников отвечала слишком долго, список собран без них.")
-        keys, shown = excluded_keys(history)
-        merged = {key: item for key, item in rank(results, level).items() if key not in keys}
-        checked = sum(bool(item.get("check")) for item in merged.values())
-        if checked:
-            job.begin(f"Сверяю ролики YouTube с каталогом Deezer: {min(checked, 80)}")
-        merged = verified(merged, inner)
     finally:
         outer.shutdown(wait=False, cancel_futures=True)
         inner.shutdown(wait=False, cancel_futures=True)
-    chosen = select(merged, shown, limit)
+    if not send:
+        chosen = select(merged, shown, limit)
     job.begin("Собираю список")
-    job.note(f"Вариантов {len(merged)}, выбрано {len(chosen)}")
-    now = time.time()
-    with connect() as db:
-        db.execute("DELETE FROM wave_shown WHERE shown<?", (now - SHOWN_DAYS * 86400,))
-        db.executemany("INSERT INTO wave_shown(key,shown) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET shown=excluded.shown",
-                       [(key, now) for key, _ in chosen])
-    items = []
-    for _, item in chosen:
-        seed = " — ".join(part for part in item["seeds"][0] if part)
-        items.append({"artist": item["artist"], "title": item["title"], "match": None, "url": item["url"],
-                      "source": f"Похоже на {seed} · {', '.join(NAMES[name] for name in item['sources'])}"})
+    job.note(f"Вариантов {total}, выбрано {len(chosen)}")
+    remember_shown(chosen)
+    items = [described(item) for _, item in chosen]
     report = job.snapshot()
     return {"items": items, "sources": report["sources"], "notes": notes, "seconds": report["seconds"], "log": report["log"],
             "seeds": [label(seed) for seed in seeds]}
