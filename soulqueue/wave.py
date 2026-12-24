@@ -11,7 +11,7 @@ import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError as LateAnswers, as_completed, wait
 
-from . import navidrome, playlists, state, wave_sources
+from . import navidrome, playlists, portions, state, wave_sources
 from .config import WAVE_PLAYLIST_ID
 from .db import connect, save_settings, settings
 from .wave_sources import NAMES, SourceError, norm, track_key
@@ -170,6 +170,8 @@ navidrome_cache = {"at": 0.0, "songs": [], "error": None}
 
 def forget_navidrome():
     navidrome_cache.update(at=0.0, songs=[], error=None)
+    navidrome.session.clear()
+    portions.lookup.update(next=0.0, error=None)
 
 
 def navidrome_history():
@@ -878,7 +880,8 @@ def start(limit=25, level="known", source="auto", download=True, job_id=None, sh
     try:
         with state.lock:
             epoch = state.stop_epoch
-        threading.Thread(target=run, args=(start_job(key), options, download, epoch), daemon=True).start()
+        portions.begin(key)
+        threading.Thread(target=run, args=(key, start_job(key), options, download, epoch), daemon=True).start()
     except Exception:
         with running_lock:
             running.clear()
@@ -886,7 +889,7 @@ def start(limit=25, level="known", source="auto", download=True, job_id=None, sh
     return key, True
 
 
-def run(job, options, download, epoch):
+def run(key, job, options, download, epoch):
     batch = (str(uuid.uuid4()), time.time())
 
     def send(items):
@@ -900,6 +903,7 @@ def run(job, options, download, epoch):
         # Плейлист хранит весь текущий список, поэтому каждый раз записывается вместе с уже переданным.
         stored = playlists.store_recommendation_playlist([*job.items, *items], PLAYLIST_ID, name, "wave")
         playlists.queue_recommendations(stored[-len(items):], download=download, batch=batch)
+        portions.add(key, stored[-len(items):])
         with job.lock:
             job.items.extend(items)
         job.note(f"Отправлено на поиск: {', '.join(label((item['artist'], item['title'])) for item in items)}")
@@ -918,6 +922,10 @@ def run(job, options, download, epoch):
         job.note(job.error)
     finally:
         job.flush()
+        try:
+            portions.finish(key, job.error)
+        except sqlite3.Error as exc:
+            log.warning("Could not save wave portion: %s", exc)
         with running_lock:
             running.clear()
         job.done = True

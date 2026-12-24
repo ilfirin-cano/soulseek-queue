@@ -1,0 +1,119 @@
+"""Порции «Волны» для плеера: что подобрано, что уже скачано и под каким номером это лежит в Navidrome.
+
+Порция хранится в базе отдельно от плейлиста и очереди: плейлист помнит только последний подбор,
+а записи очереди пользователь может очистить.
+"""
+import logging
+import threading
+import time
+
+from . import navidrome, state
+from .config import MAX_MOVE_ATTEMPTS, STATUS_GROUPS
+from .db import connect
+from .playlists import library_file
+
+log = logging.getLogger("soulqueue")
+KEEP = 200                # столько последних порций хранится
+INDEX_SECONDS = 600       # дольше этого плеер не ждёт, пока Navidrome увидит готовый файл
+LOOKUP_SECONDS, LOOKUP_PAUSE = 3, 15   # как часто спрашивать Navidrome о новых файлах: обычно и после ошибки
+PENDING = ("waiting", "searching", "downloading", "indexing")
+STATES = {status: group for group, statuses in STATUS_GROUPS.items() for status in statuses}
+
+lookup_lock, lookup = threading.Lock(), {"next": 0.0, "error": None}
+
+
+def begin(portion_id):
+    with connect() as db:
+        db.execute("DELETE FROM wave_portion_items WHERE portion_id=?", (portion_id,))
+        db.execute("INSERT OR REPLACE INTO wave_portions(id,created) VALUES(?,?)", (portion_id, time.time()))
+        old = "(SELECT id FROM wave_portions ORDER BY created DESC,rowid DESC LIMIT -1 OFFSET ?)"
+        db.execute(f"DELETE FROM wave_portion_items WHERE portion_id IN {old}", (KEEP,))
+        db.execute(f"DELETE FROM wave_portions WHERE id IN {old}", (KEEP,))
+
+
+def add(portion_id, items):
+    """Запомнить треки, уже поставленные в очередь. items — рекомендации с номерами из плейлиста."""
+    now = time.time()
+    with connect() as db:
+        for item in items:
+            # Трек мог остаться от прошлого подбора вместе с файлом: тогда новой записи в очереди нет.
+            known = db.execute("""SELECT ri.track_id,COALESCE(NULLIF(t.local_path,''),ri.local_path) AS path
+                FROM recommendation_items ri LEFT JOIN tracks t ON t.id=ri.track_id WHERE ri.id=?""", (item["id"],)).fetchone()
+            path = known["path"] if known else None
+            db.execute("""INSERT INTO wave_portion_items(portion_id,artist,title,source,track_id,path,file_at)
+                VALUES(?,?,?,?,?,?,?)""", (portion_id, item["artist"], item["title"], item.get("source") or "",
+                                           known["track_id"] if known else None, path, now if path else None))
+
+
+def finish(portion_id, error=None):
+    with connect() as db:
+        db.execute("UPDATE wave_portions SET finished=?,error=? WHERE id=?", (time.time(), error, portion_id))
+
+
+def _state(row, now):
+    """Состояние трека для плеера и причина, если он не будет готов."""
+    if row["path"] and library_file(row["path"]):
+        if row["navidrome_id"]:
+            return "ready", None
+        if now - (row["file_at"] or now) > INDEX_SECONDS:
+            return "failed", "Файл скачан, но Navidrome его не видит"
+        return "indexing", None
+    if not row["status"]:
+        return "removed", "Файл удалён" if row["path"] else "Удалён из очереди"
+    if row["status"] == "downloaded":
+        if row["path"]:
+            return "removed", "Файл удалён"
+        if row["move_attempts"] >= MAX_MOVE_ATTEMPTS:
+            return "failed", row["result"]
+        return "downloading", None  # Файл ещё переносится в библиотеку.
+    group = STATES.get(row["status"], "waiting")
+    return group, row["error"] or row["result"] if group in ("failed", "not_found") else None
+
+
+def _find_in_navidrome(rows):
+    """Узнать номера песен для готовых файлов. Вернуть {номер строки: номер песни}."""
+    if not navidrome.configured():
+        lookup["error"] = "Navidrome не подключён"
+        return {}
+    if not lookup_lock.acquire(blocking=False):
+        return {}
+    try:
+        if time.time() < lookup["next"]:
+            return {}
+        try:
+            found = navidrome.songs_by_path({row["path"]: row["title"] for row in rows})
+            lookup.update(next=time.time() + LOOKUP_SECONDS, error=None)
+        except RuntimeError as exc:
+            log.warning("Could not find new songs in Navidrome: %s", exc)
+            lookup.update(next=time.time() + LOOKUP_PAUSE, error=str(exc))
+            return {}
+    finally:
+        lookup_lock.release()
+    found = {row["id"]: found[row["path"]] for row in rows if row["path"] in found}
+    with connect() as db:
+        db.executemany("UPDATE wave_portion_items SET navidrome_id=? WHERE id=?", [(song, item) for item, song in found.items()])
+    return found
+
+
+def payload(portion_id):
+    with connect() as db:
+        portion = db.execute("SELECT * FROM wave_portions WHERE id=?", (portion_id,)).fetchone()
+        rows = [dict(row) for row in db.execute("""SELECT p.*,t.status,t.result,t.error,t.download_percent,t.move_attempts
+            FROM wave_portion_items p LEFT JOIN tracks t ON t.id=p.track_id WHERE p.portion_id=? ORDER BY p.id""", (portion_id,))]
+    if not portion:
+        return None
+    missing = [row for row in rows if row["path"] and not row["navidrome_id"] and library_file(row["path"])]
+    found = _find_in_navidrome(missing) if missing else {}
+    now, items = time.time(), []
+    for position, row in enumerate(rows, start=1):
+        row["navidrome_id"] = found.get(row["id"], row["navidrome_id"])
+        status, reason = _state(row, now)
+        items.append({"position": position, "artist": row["artist"], "title": row["title"], "source": row["source"], "state": status,
+                      "percent": row["download_percent"] if status == "downloading" else None,
+                      "navidrome_id": row["navidrome_id"] if status == "ready" else None, "reason": reason})
+    picking = portion["finished"] is None
+    return {"id": portion["id"], "created": portion["created"], "picking": picking,
+            "done": not picking and not any(item["state"] in PENDING for item in items),
+            "error": portion["error"], "ready": sum(item["state"] == "ready" for item in items), "items": items,
+            "paused": state.pause_event.is_set(), "slskd_error": state.slskd_error,
+            "navidrome_error": lookup["error"] if any(item["state"] == "indexing" for item in items) else None}

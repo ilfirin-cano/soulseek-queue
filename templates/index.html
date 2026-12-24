@@ -13,7 +13,7 @@
     <div class="brand"><span class="logo" aria-hidden="true">♫</span><h1>Треклист <span>→</span> slskd</h1></div>
     <div class="top-actions">
       <span class="connection" id="connection" role="status">Подключение…</span>
-      <span class="version-label">v0.0.20</span>
+      <span class="version-label">v0.0.21</span>
       <button class="icon-button" id="settings-open" aria-label="Настройки" aria-expanded="false" aria-controls="settings-panel" title="Настройки">⚙</button>
     </div>
   </header>
@@ -250,6 +250,14 @@
     <button class="primary full">Проверить и подключить</button>
     <button class="text-button" type="button" id="navidrome-forget" hidden>Удалить подключение</button>
   </form>
+  <section id="access-key">
+    <h3>Доступ для плеера</h3>
+    <p class="form-note" id="access-key-state"></p>
+    <label id="access-key-field" hidden>Новый ключ<input id="access-key-value" readonly><small>Скопируйте его сейчас: больше он не покажется.</small></label>
+    <p class="form-note">С этим ключом плеер обращается к <code>/api/v1</code>. Веб-интерфейс работает без ключа.</p>
+    <button class="primary full" type="button" id="access-key-create"></button>
+    <button class="text-button" type="button" id="access-key-delete" hidden>Удалить ключ</button>
+  </section>
 </aside>
 </div>
 

@@ -87,6 +87,7 @@ def init_db():
             UPDATE playlist_entries SET track_id=NULL WHERE track_id=OLD.id;
             END""")
         _init_wave_log(db)
+        _init_wave_portions(db)
         for key, value in {**DEFAULTS, "paused": "false"}.items():
             db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)", (key, str(value)))
         version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -132,6 +133,24 @@ def _init_wave_log(db):
     db.execute(f"""CREATE TRIGGER IF NOT EXISTS wave_log_deleted AFTER DELETE ON tracks WHEN OLD.{wave} BEGIN
         INSERT INTO wave_log(at,status,track,text) VALUES({now},OLD.status,OLD.title,'Удалено из очереди');
         END""")
+
+
+def _init_wave_portions(db):
+    """Порции «Волны» для плеера. Путь к файлу записывает триггер: он остаётся и после очистки очереди."""
+    db.execute("""CREATE TABLE IF NOT EXISTS wave_portions (
+        id TEXT PRIMARY KEY, created REAL NOT NULL, finished REAL, error TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS wave_portion_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, portion_id TEXT NOT NULL,
+        artist TEXT NOT NULL, title TEXT NOT NULL, source TEXT NOT NULL,
+        track_id TEXT, path TEXT, file_at REAL, navidrome_id TEXT)""")
+    db.execute("CREATE INDEX IF NOT EXISTS wave_portion_items_portion ON wave_portion_items(portion_id)")
+    db.execute("CREATE INDEX IF NOT EXISTS wave_portion_items_track ON wave_portion_items(track_id)")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS wave_portion_file AFTER UPDATE OF local_path ON tracks
+        WHEN COALESCE(NEW.local_path,'')<>'' AND NEW.local_path IS NOT OLD.local_path BEGIN
+        UPDATE wave_portion_items SET path=NEW.local_path,file_at=(julianday('now')-2440587.5)*86400,navidrome_id=NULL
+            WHERE track_id=NEW.id;
+        END""")
+    db.execute("UPDATE wave_portions SET finished=?,error='Подбор прерван перезапуском приложения' WHERE finished IS NULL", (time.time(),))
 
 
 def _migrate_to_1(db):

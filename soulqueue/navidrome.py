@@ -1,7 +1,10 @@
 """Подключение к Navidrome и обновление его библиотеки."""
 import hashlib
 import logging
+import random
+import threading
 import time
+import unicodedata
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
@@ -12,6 +15,7 @@ from .config import NAVIDROME_PASSWORD, NAVIDROME_SCAN_TARGETS, NAVIDROME_URL, N
 from .db import settings
 
 log = logging.getLogger("soulqueue")
+NEW_SONGS = 200     # среди стольких последних песен библиотеки ищутся только что скачанные
 
 
 def connection():
@@ -66,40 +70,88 @@ def navidrome_call(method, wait_seconds=15, access=None, **params):
     return payload
 
 
-def played_songs(count):
-    """Самые частые и недавно прослушанные песни, до count тех и других.
+# Вход в собственный API Navidrome: он ограничивает число входов, поэтому один токен служит многим запросам.
+session, session_lock = {}, threading.Lock()
 
-    В Subsonic API такого списка нет, только альбомы, поэтому запрос идёт к собственному API Navidrome.
-    """
-    url, username, password = connection()
 
-    def ask(method, path, **kwargs):
+def _native_request(method, url, **kwargs):
+    try:
+        response = requests.request(method, url, timeout=8, **kwargs)
+        if response.status_code == 401:
+            raise PermissionError
+        response.raise_for_status()
+        return response.json()
+    except requests.Timeout as exc:
+        raise RuntimeError("Navidrome не отвечает") from exc
+    except requests.HTTPError as exc:
+        raise RuntimeError(f"Navidrome ответил ошибкой HTTP {exc.response.status_code}") from exc
+    except requests.ConnectionError as exc:
+        raise RuntimeError("Нет соединения с Navidrome") from exc
+    except (requests.RequestException, ValueError) as exc:
+        raise RuntimeError("Navidrome не отдал список песен") from exc
+
+
+def native_songs(**params):
+    """Песни из собственного API Navidrome: в Subsonic API нет ни сортировки по прослушиваниям, ни настоящих путей."""
+    access = url, username, password = connection()
+
+    def token(refused=None):
+        with session_lock:
+            if session.get("access") != access or session["token"] == refused:
+                session.clear()
+                value = _native_request("POST", f"{url}/auth/login", json={"username": username, "password": password}).get("token")
+                if not value:
+                    raise RuntimeError("Navidrome не отдал список песен")
+                session.update(access=access, token=value)
+            return session["token"]
+
+    def songs(value):
+        return _native_request("GET", f"{url}/api/song", headers={"X-ND-Authorization": f"Bearer {value}"}, params=params)
+
+    try:
+        value = token()
         try:
-            response = requests.request(method, f"{url}{path}", timeout=8, **kwargs)
-            if response.status_code == 401:
-                raise RuntimeError("Navidrome не принял имя или пароль")
-            response.raise_for_status()
-            return response.json()
-        except requests.Timeout as exc:
-            raise RuntimeError("Navidrome не отвечает") from exc
-        except requests.HTTPError as exc:
-            raise RuntimeError(f"Navidrome ответил ошибкой HTTP {exc.response.status_code}") from exc
-        except requests.ConnectionError as exc:
-            raise RuntimeError("Нет соединения с Navidrome") from exc
-        except (requests.RequestException, ValueError) as exc:
-            raise RuntimeError("Navidrome не отдал список песен") from exc
+            return songs(value)
+        except PermissionError:
+            return songs(token(refused=value))  # Токен устарел.
+    except PermissionError as exc:
+        raise RuntimeError("Navidrome не принял имя или пароль") from exc
 
-    token = ask("POST", "/auth/login", json={"username": username, "password": password}).get("token")
-    if not token:
-        raise RuntimeError("Navidrome не отдал список песен")
 
+def played_songs(count):
+    """Самые частые и недавно прослушанные песни, до count тех и других."""
     def songs(order):
-        return ask("GET", "/api/song", headers={"X-ND-Authorization": f"Bearer {token}"},
-                   params={"_sort": order, "_order": "DESC", "_start": 0, "_end": count})
+        return native_songs(_sort=order, _order="DESC", _start=0, _end=count)
 
     with ThreadPoolExecutor(2) as pool:
         found = {song["id"]: song for page in pool.map(songs, ("playCount", "playDate")) for song in page}
     return [song for song in found.values() if song.get("playCount")]
+
+
+def songs_by_path(paths):
+    """Номера песен по путям файлов: {путь от папки плейлистов: название} → {путь: номер}.
+
+    Сравниваются пути, а не теги: у файлов из Soulseek теги бывают неверными. Папка плейлистов может лежать
+    в библиотеке Navidrome глубже, поэтому сверяется конец пути.
+    """
+    def plain(path):
+        return "/" + unicodedata.normalize("NFC", str(path or "").replace("\\", "/")).strip("/")
+
+    found = {}
+
+    def match(songs):
+        for song in songs:
+            for path in paths:
+                if path not in found and not song.get("missing") and plain(song.get("path")).endswith(plain(path)):
+                    found[path] = song["id"]
+
+    match(native_songs(_sort="createdAt", _order="DESC", _start=0, _end=NEW_SONGS))
+    left = [path for path in paths if path not in found and paths[path]]
+    # Файл мог попасть в библиотеку давно: тогда среди новых его нет. За раз ищется несколько, остальные — в следующий.
+    for path in random.sample(left, min(5, len(left))):
+        if path not in found:
+            match(native_songs(title=paths[path], _sort="createdAt", _order="DESC", _start=0, _end=100))
+    return found
 
 
 def navidrome_scan_monitor():

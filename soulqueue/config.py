@@ -25,6 +25,8 @@ DEFAULTS = {
     "lastfm_auth_token": "",
     # Подключение из интерфейса; пока оно пустое, действуют переменные NAVIDROME_*.
     "navidrome_url": "", "navidrome_username": "", "navidrome_password": "", "navidrome_enabled": "true",
+    # Хеш ключа, с которым плеер обращается к /api/v1; сам ключ не хранится.
+    "api_access_key_hash": "",
     # Сколько процентов отправных точек «Волны» брать из прослушиваний.
     "wave_history_share": "60",
     # Доли треков для «Всех источников», в процентах.
@@ -44,6 +46,8 @@ MAX_STALL_SECONDS = 86400
 SEARCH_LIMIT = int(os.environ.get("SEARCH_LIMIT", "34"))
 SEARCH_LIMIT_SECONDS = int(os.environ.get("SEARCH_LIMIT_SECONDS", "220"))
 WAVE_PLAYLIST_ID = "my_wave"
+# Ключ для /api/v1; если задан, заменяет созданный в интерфейсе.
+API_ACCESS_KEY = os.environ.get("API_ACCESS_KEY", "").strip()
 AUDIO_EXTS = {".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wav", ".aiff", ".wma"}
 NAVIDROME_MUSIC_PATH = os.environ.get("NAVIDROME_MUSIC_PATH", "").strip()
 NAVIDROME_PLAYLIST_PATH = os.environ.get("NAVIDROME_PLAYLIST_PATH", "").strip()

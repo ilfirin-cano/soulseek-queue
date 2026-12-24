@@ -359,6 +359,7 @@ $('#settings-open').onclick = event => {
     settingsForm.elements.api_key.value = '';
     settingsForm.elements.api_key.placeholder = values.api_key_set ? 'Сохранён · введите новый для замены' : 'Не задан';
     await loadNavidrome();
+    await loadAccessKey();
     toggleSettings(true);
     settingsForm.elements.slskd_url.focus();
   });
@@ -402,6 +403,33 @@ $('#navidrome-forget').onclick = event => {
     await api('/api/navidrome', {method: 'DELETE'});
     await loadNavidrome();
     await loadWaveConfig();
+  });
+};
+/* Ключ плеера для /api/v1 */
+async function loadAccessKey(key = '') {
+  const state = await api('/api/access-key');
+  $('#access-key-state').textContent = state.from_env ? 'Ключ задан в файле .env.' : state.set ? 'Ключ создан.' : 'Ключа нет: плеер подключиться не может.';
+  $('#access-key-field').hidden = !key;
+  $('#access-key-value').value = key;
+  $('#access-key-create').hidden = state.from_env;
+  $('#access-key-create').textContent = state.set ? 'Заменить ключ' : 'Создать ключ';
+  $('#access-key-create').dataset.replace = state.set ? 'yes' : '';
+  $('#access-key-delete').hidden = !state.set || state.from_env;
+}
+$('#access-key-create').onclick = event => {
+  const button = event.currentTarget;
+  act(button, async () => {
+    if (button.dataset.replace && !await ask({title: 'Заменить ключ?', text: 'Плеер с прежним ключом потеряет доступ.', ok: 'Заменить', danger: true})) return;
+    await loadAccessKey((await api('/api/access-key', {method: 'POST'})).key);
+    $('#access-key-value').select();
+  });
+};
+$('#access-key-delete').onclick = event => {
+  const button = event.currentTarget;
+  act(button, async () => {
+    if (!await ask({title: 'Удалить ключ?', text: 'Плеер потеряет доступ, пока вы не создадите новый.', ok: 'Удалить', danger: true})) return;
+    await api('/api/access-key', {method: 'DELETE'});
+    await loadAccessKey();
   });
 };
 $('#settings-close').onclick = () => { toggleSettings(false); $('#settings-open').focus(); };
