@@ -13,7 +13,7 @@
     <div class="brand"><span class="logo" aria-hidden="true">♫</span><h1>Треклист <span>→</span> slskd</h1></div>
     <div class="top-actions">
       <span class="connection" id="connection" role="status">Подключение…</span>
-      <span class="version-label">v0.0.17</span>
+      <span class="version-label">v0.0.18</span>
       <button class="icon-button" id="settings-open" aria-label="Настройки" aria-expanded="false" aria-controls="settings-panel" title="Настройки">⚙</button>
     </div>
   </header>
@@ -133,7 +133,10 @@
         <div id="wave-variants-list"></div>
       </details>
     </details>
-    <button class="secondary wave-full-log" type="button" id="wave-full-log">Подробный лог подбора, поиска и скачивания</button>
+    <div class="wave-logs">
+      <button class="secondary" type="button" id="wave-full-log">Подробный лог подбора, поиска и скачивания</button>
+      <button class="secondary" type="button" id="wave-history-log">Постоянный лог всех подборов</button>
+    </div>
   </section>
 
   <section id="playlists-view" role="tabpanel" aria-labelledby="tab-playlists" hidden>
@@ -251,9 +254,10 @@
   <div id="files-list"></div>
 </dialog>
 <dialog id="wave-log-dialog" class="wide" aria-labelledby="wave-log-title">
-  <div class="section-head"><h2 id="wave-log-title">Подробный лог</h2><button class="icon-button" id="wave-log-close" aria-label="Закрыть">×</button></div>
+  <div class="section-head"><h2 id="wave-log-title"></h2><div class="top-actions"><button class="secondary" id="wave-log-clear" type="button">Очистить</button><button class="icon-button" id="wave-log-close" aria-label="Закрыть">×</button></div></div>
   <p id="wave-log-note"></p>
   <ol id="wave-log-lines"></ol>
+  <button class="more-button" id="wave-log-more" type="button" hidden>Показать более ранние</button>
 </dialog>
 <div id="toast" role="status"></div>
 <script src="/static/app.js"></script>

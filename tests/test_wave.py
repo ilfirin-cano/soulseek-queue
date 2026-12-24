@@ -601,3 +601,38 @@ def test_full_log_follows_wave_tracks_to_the_end(client, answers, add_track, sls
         ("download_error", "Сбой · ошибка: нет связи"), ("download_error", "Удалено из очереди")]
     ask(client, source="yandex")
     assert not any(row["status"] for row in client.get("/api/wave/log").json["entries"])  # Новый подбор начинает лог заново.
+
+
+def test_history_log_outlives_runs_and_logs_are_cleared_separately(client, answers):
+    from soulqueue.db import init_db
+    log = lambda: client.get("/api/wave/log").json["entries"]  # noqa: E731
+    history = lambda query="": client.get("/api/wave/log/history" + query).json  # noqa: E731
+    answers["yandex"] = [song("Louna", "Мама")]
+    ask(client, source="yandex")
+    first = {row["id"] for row in log()}
+    ask(client, source="yandex")
+    init_db()  # Перезапуск и обновление лог не трогают.
+    second = {row["id"] for row in log()}
+    assert first and second and not first & second
+    assert {row["id"] for row in history()["entries"]} == first | second and not history()["more"]
+    assert client.delete("/api/wave/log").status_code == 200
+    assert log() == [] and len(history()["entries"]) == len(first | second)
+    ask(client, source="yandex")
+    third = {row["id"] for row in log()}
+    client.delete("/api/wave/log/history")
+    assert history()["entries"] == [] and {row["id"] for row in log()} == third
+    client.delete("/api/wave/log")
+    with connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM wave_log").fetchone()[0] == 0  # Ненужные обоим строки не копятся.
+    ask(client, source="yandex")
+    assert log() and len(history()["entries"]) == len(log())
+    assert "wave_log_from" not in client.get("/api/settings").json
+
+
+def test_history_log_is_read_by_pages(client):
+    with connect() as db:
+        db.executemany("INSERT INTO wave_log(at,text) VALUES(1,?)", [(str(n),) for n in range(wave.LOG_PAGE + 3)])
+    page = client.get("/api/wave/log/history").json
+    assert page["more"] and len(page["entries"]) == wave.LOG_PAGE and page["entries"][0]["text"] == str(wave.LOG_PAGE + 2)
+    rest = client.get(f"/api/wave/log/history?before={page['entries'][-1]['id']}").json
+    assert [row["text"] for row in rest["entries"]] == ["2", "1", "0"] and not rest["more"]

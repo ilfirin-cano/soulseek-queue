@@ -1,7 +1,7 @@
 """HTTP API «Волны» и подключения к Navidrome."""
 import logging
 
-from flask import Blueprint, jsonify
+from flask import Blueprint, jsonify, request
 
 from . import navidrome, wave
 from .db import save_settings, settings
@@ -104,6 +104,25 @@ def wave_variants(job_id):
 def wave_log():
     """Подробный лог последнего подбора, поиска и скачивания."""
     return jsonify(entries=wave.full_log())
+
+
+@bp.delete("/api/wave/log")
+def clear_wave_log():
+    wave.clear_log()
+    return jsonify(ok=True)
+
+
+@bp.get("/api/wave/log/history")
+def wave_history_log():
+    """Постоянный лог всех подборов, новые строки сверху; before — номер строки, раньше которой читать."""
+    entries, more = wave.history_log(request.args.get("before", type=int))
+    return jsonify(entries=entries, more=more)
+
+
+@bp.delete("/api/wave/log/history")
+def clear_wave_history_log():
+    wave.clear_log(history=True)
+    return jsonify(ok=True)
 
 
 @bp.get("/api/navidrome")

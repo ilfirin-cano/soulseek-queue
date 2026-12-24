@@ -286,6 +286,8 @@ class Job:
         """Записать подробный лог в базу одним разом: отдельная запись каждой строки тормозила бы подбор."""
         with self.lock:
             rows, self.trace = self.trace, []
+        if not rows:
+            return
         try:
             with connect() as db:
                 db.executemany("INSERT INTO wave_log(at,text) VALUES(?,?)", rows)
@@ -419,14 +421,14 @@ OUTCOMES = {
     "late": "Пришли, когда список был уже собран",
 }
 jobs, jobs_lock, latest = {}, threading.Lock(), None
+LOG_PAGE = 500          # столько строк постоянного лога отдаётся за раз
 
 
 def start_job(key):
-    """Новый подбор. Подробный лог начинается заново."""
+    """Новый подбор. Подробный лог начинается заново, постоянный продолжается."""
     global latest
+    clear_log()
     job = latest = Job()
-    with connect() as db:
-        db.execute("DELETE FROM wave_log")
     if key:
         with jobs_lock:
             jobs[key] = job
@@ -452,7 +454,32 @@ def full_log():
     if latest:
         latest.flush()
     with connect() as db:
-        return [dict(row) for row in db.execute("SELECT at,status,track,text FROM wave_log ORDER BY at,id")]
+        return [dict(row) for row in db.execute("SELECT id,at,status,track,text FROM wave_log WHERE id>? ORDER BY at,id",
+                                                (int(settings()["wave_log_from"]),))]
+
+
+def history_log(before=None, limit=LOG_PAGE):
+    """Страница постоянного лога, новые строки сверху: (строки, есть ли более ранние)."""
+    if latest:
+        latest.flush()
+    with connect() as db:
+        rows = db.execute("SELECT id,at,status,track,text FROM wave_log WHERE id>? AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT ?",
+                          (int(settings()["wave_history_log_from"]), before, before, limit + 1)).fetchall()
+    return [dict(row) for row in rows[:limit]], len(rows) > limit
+
+
+def clear_log(history=False):
+    """Очистить подробный лог или, при history, постоянный. Другой лог при этом не меняется.
+
+    Из базы удаляются только строки, которых больше нет ни в одном из них.
+    """
+    if latest:
+        latest.flush()
+    with connect() as db:
+        db.execute("""UPDATE settings SET value=COALESCE((SELECT seq FROM sqlite_sequence WHERE name='wave_log'),0) WHERE key=?""",
+                   ("wave_history_log_from" if history else "wave_log_from",))
+        db.execute("""DELETE FROM wave_log WHERE id<=(SELECT MIN(CAST(value AS INTEGER)) FROM settings
+            WHERE key IN ('wave_log_from','wave_history_log_from'))""")
 
 
 def collect(seed, source, report, pool):
@@ -759,6 +786,9 @@ def recommend(limit=25, level="known", source="auto", job_id=None, job=None, sen
     job.note(f"Вариантов {total}, выбрано {len(chosen)}")
     remember_shown(chosen)
     job.chosen = {key for key, _ in chosen}
+    for task in tasks:
+        # Ответы, пришедшие после конца подбора, тоже остаются в постоянном логе.
+        task.add_done_callback(lambda _: job.flush())
     offered = job.variants()
     counts = {reason: sum(row["reason"] == reason for row in offered) for reason in OUTCOMES.values()}
     job.detail(f"Всего предложено разных треков {len(offered)}. " + "; ".join(f"{reason} — {count}" for reason, count in counts.items() if count))

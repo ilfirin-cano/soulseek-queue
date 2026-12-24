@@ -601,23 +601,66 @@ $('#wave-variants').ontoggle = async () => {
     toast(error.message, true);
   }
 };
-/* Подробный лог хранится на сервере и дополняется, пока треки ищутся и скачиваются. */
+/* Подробный лог — последний подбор, постоянный — все подборы, новые строки сверху. Оба хранятся на сервере и дополняются. */
 const waveLogDialog = $('#wave-log-dialog');
-let waveLogHtml = null;
+let waveLogHtml = '', waveLogHistory = false, waveLogOlder = new Map(), waveLogMore = false;
 async function loadWaveLog() {
-  const {entries} = await api('/api/wave/log');
-  $('#wave-log-note').textContent = entries.length
-    ? `Последний подбор, ${new Date(entries[0].at * 1000).toLocaleString('ru')}. Строк: ${entries.length}, обновляется само.`
-    : 'Лог пуст: он появится после следующего подбора.';
-  const html = entries.map(({at, status, track, text}) => `<li><time>${new Date(at * 1000).toLocaleTimeString('ru')}</time>
+  const history = waveLogHistory, older = waveLogOlder;
+  let entries;
+  if (history) {
+    const page = await api('/api/wave/log/history');
+    if (!older.size) waveLogMore = page.more;
+    for (const entry of page.entries) older.set(entry.id, entry);
+    entries = [...older.values()].sort((left, right) => right.id - left.id);
+  } else {
+    ({entries} = await api('/api/wave/log'));
+  }
+  /* Пока ждали ответа, лог могли переключить или очистить. */
+  if (history === waveLogHistory && older === waveLogOlder) renderWaveLog(entries);
+}
+function renderWaveLog(entries) {
+  $('#wave-log-title').textContent = waveLogHistory ? 'Постоянный лог' : 'Подробный лог';
+  $('#wave-log-note').textContent = waveLogHistory
+    ? entries.length ? 'Все подборы, новые строки сверху. Лог не стирается при новом подборе и обновлении приложения.' : 'Лог пуст: он пополнится при следующем подборе.'
+    : entries.length ? `Последний подбор, ${new Date(entries[0].at * 1000).toLocaleString('ru')}. Строк: ${entries.length}, обновляется само.`
+      : 'Лог пуст: он появится после следующего подбора.';
+  const time = at => waveLogHistory ? new Date(at * 1000).toLocaleString('ru') : new Date(at * 1000).toLocaleTimeString('ru');
+  const html = entries.map(({at, status, track, text}) => `<li><time>${time(at)}</time>
     <span class="badge ${BADGES[status] || ''}">${esc(status ? LABELS[status] || status : 'Подбор')}</span>${track ? `<strong>${esc(track)}</strong> ` : ''}${esc(text.replace(/^ · /, ''))}</li>`).join('');
   if (html !== waveLogHtml) $('#wave-log-lines').innerHTML = waveLogHtml = html;
+  $('#wave-log-clear').disabled = !entries.length;
+  $('#wave-log-more').hidden = !waveLogHistory || !waveLogMore;
 }
-$('#wave-full-log').onclick = event => act(event.currentTarget, async () => {
+const openWaveLog = history => event => act(event.currentTarget, async () => {
+  waveLogHistory = history;
+  waveLogOlder = new Map();
   await loadWaveLog();
   waveLogDialog.showModal();
+  waveLogDialog.scrollTop = 0;
 });
+$('#wave-full-log').onclick = openWaveLog(false);
+$('#wave-history-log').onclick = openWaveLog(true);
 $('#wave-log-close').onclick = () => waveLogDialog.close();
+$('#wave-log-more').onclick = event => act(event.currentTarget, async () => {
+  const older = waveLogOlder;
+  const page = await api(`/api/wave/log/history?before=${Math.min(...older.keys())}`);
+  if (older !== waveLogOlder) return;
+  for (const entry of page.entries) older.set(entry.id, entry);
+  waveLogMore = page.more;
+  await loadWaveLog();
+});
+$('#wave-log-clear').onclick = async () => {
+  const history = waveLogHistory;
+  if (history && !await ask({title: 'Очистить постоянный лог?', text: 'Записи обо всех прошлых подборах будут удалены без возможности восстановления. Очередь, плейлисты и файлы останутся.', ok: 'Очистить', danger: true})) return;
+  try {
+    await api(history ? '/api/wave/log/history' : '/api/wave/log', {method: 'DELETE'});
+    waveLogOlder = new Map();
+    await loadWaveLog();
+    toast(history ? 'Постоянный лог очищен' : 'Подробный лог очищен');
+  } catch (error) {
+    toast(error.message, true);
+  }
+};
 const waveOptions = () => ({limit: $('#wave-limit').value, level: $('#wave-level').value, source: $('#wave-source').value});
 /* Подбор с немедленным поиском идёт на сервере; страница только показывает его, в том числе после перезагрузки. */
 async function followRun(job) {
