@@ -13,7 +13,7 @@
     <div class="brand"><span class="logo" aria-hidden="true">♫</span><h1>Треклист <span>→</span> slskd</h1></div>
     <div class="top-actions">
       <span class="connection" id="connection" role="status">Подключение…</span>
-      <span class="version-label">v0.0.18</span>
+      <span class="version-label">v0.0.19</span>
       <button class="icon-button" id="settings-open" aria-label="Настройки" aria-expanded="false" aria-controls="settings-panel" title="Настройки">⚙</button>
     </div>
   </header>
@@ -72,6 +72,7 @@
         </select></label>
         <label>Источник<select id="wave-source">
           <option value="auto">Авто: Яндекс, затем остальные</option>
+          <option value="all">Все источники</option>
           <option value="yandex">Только Яндекс.Музыка</option>
           <option value="deezer">Только Deezer</option>
           <option value="listenbrainz">Только ListenBrainz</option>
@@ -79,6 +80,15 @@
         </select></label>
         <label>Количество<input id="wave-limit" type="number" min="1" max="50" value="25"></label>
       </div>
+      <fieldset class="wave-mix" id="wave-mix" hidden>
+        <legend>Доля каждого источника</legend>
+        <div class="wave-mix-bar" id="wave-mix-bar" aria-hidden="true"></div>
+        <div id="wave-mix-rows"></div>
+        <div class="wave-mix-foot">
+          <p class="form-note">Сдвиньте один ползунок — остальные подстроятся, в сумме всегда 100%. 0% — источник не спрашивается. «Закрепить» не даёт доле меняться. Если источник не наберёт свою долю, её заполнят другие.</p>
+          <button class="text-button" type="button" id="wave-mix-even">Поровну</button>
+        </div>
+      </fieldset>
       <div class="lastfm-buttons">
         <button class="primary" id="wave-load">Подобрать треки</button>
         <button class="secondary" type="button" id="wave-start-find">Подобрать и найти</button>

@@ -27,6 +27,8 @@ DEFAULTS = {
     "navidrome_url": "", "navidrome_username": "", "navidrome_password": "", "navidrome_enabled": "true",
     # Сколько процентов отправных точек «Волны» брать из прослушиваний.
     "wave_history_share": "60",
+    # Доли треков для «Всех источников», в процентах.
+    "wave_source_shares": '{"yandex": 25, "deezer": 25, "listenbrainz": 25, "youtube": 25}',
     # Всё, что попало в очередь и плейлисты до этого времени, «Волна» может предлагать снова.
     "wave_forgotten_at": "0",
     # Лог «Волны» один; эти номера строк отмечают, откуда начинаются подробный лог и постоянный.

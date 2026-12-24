@@ -493,8 +493,78 @@ function showWaveShare() {
     : `Похожее ищется по ${waveSeeds} отправным точкам: песен из прослушиваний — ${songs}, исполнителей из списка — ${artists}. Если чего-то не хватает, добавляется другое.`;
 }
 $('#wave-history-share').oninput = showWaveShare;
+/* Доли источников: сумма всегда 100, сдвиг одного ползунка делят остальные незакреплённые. */
+const mix = {shares: null, base: null, locked: new Set(), saving: Promise.resolve(), pending: 0};
+function splitShares(total, weights) {
+  const names = Object.keys(weights), whole = names.reduce((sum, name) => sum + weights[name], 0);
+  if (!whole) return splitShares(total, Object.fromEntries(names.map(name => [name, 1])));
+  const parts = Object.fromEntries(names.map(name => [name, Math.floor(total * weights[name] / whole)]));
+  const left = total - names.reduce((sum, name) => sum + parts[name], 0);
+  [...names].sort((a, b) => total * weights[b] % whole - total * weights[a] % whole).slice(0, left).forEach(name => { parts[name]++; });
+  return parts;
+}
+function showMix() {
+  $('#wave-mix').hidden = $('#wave-source').value !== 'all' || !mix.shares;
+  if (!mix.shares) return;
+  const tracks = splitShares(Math.max(1, Math.min(50, Math.trunc(Number($('#wave-limit').value)) || 1)), mix.shares);
+  for (const [name, share] of Object.entries(mix.shares)) {
+    const row = $(`#wave-mix-rows [data-source="${name}"]`), range = row.querySelector('input[type=range]');
+    range.value = share;
+    range.setAttribute('aria-valuetext', `${share}%`);
+    range.disabled = mix.locked.has(name) || Object.keys(mix.shares).length - mix.locked.size < 2;
+    row.querySelector('input[type=checkbox]').checked = mix.locked.has(name);
+    row.querySelector('output').textContent = share ? `${share}% · ${tracksWord(tracks[name])}` : 'не спрашивать';
+    $(`#wave-mix-bar [data-source="${name}"]`).style.flexGrow = share;
+  }
+}
+function buildMix(sources, shares) {
+  /* Пока правка сохраняется, ответ сервера может быть старым. */
+  if (mix.base || mix.pending) return;
+  /* Порядок как на сервере: от него зависит, кому достанется лишний трек при округлении. */
+  mix.shares = Object.fromEntries(sources.map(([name]) => [name, shares[name]]));
+  if (!$('#wave-mix-rows').children.length) {
+    $('#wave-mix-bar').innerHTML = sources.map(([name]) => `<span data-source="${esc(name)}"></span>`).join('');
+    $('#wave-mix-rows').innerHTML = sources.map(([name, title]) => `<div class="wave-mix-row" data-source="${esc(name)}">
+      <strong>${esc(title)}</strong><input type="range" min="0" max="100" aria-label="Доля: ${esc(title)}"><output></output>
+      <label><input type="checkbox" aria-label="Закрепить долю: ${esc(title)}">Закрепить</label></div>`).join('');
+  }
+  showMix();
+}
+function saveMix() {
+  const body = {source_shares: {...mix.shares}};
+  mix.pending++;
+  mix.saving = mix.saving.then(() => api('/api/wave/config', {method: 'PUT', body}))
+    .catch(error => toast(`Доли источников не сохранены: ${error.message}`, true)).finally(() => { mix.pending--; });
+}
+$('#wave-mix-rows').oninput = event => {
+  if (event.target.type !== 'range') return;
+  /* Считаем от положения до начала сдвига: тогда ползунок можно увести в край и вернуть, не потеряв соотношение остальных. */
+  mix.base ||= mix.shares;
+  const name = event.target.closest('[data-source]').dataset.source, names = Object.keys(mix.base);
+  const fixed = names.filter(other => other !== name && mix.locked.has(other)), others = names.filter(other => other !== name && !mix.locked.has(other));
+  const room = 100 - fixed.reduce((sum, other) => sum + mix.base[other], 0), share = Math.min(room, Number(event.target.value));
+  mix.shares = {...mix.base, [name]: share, ...splitShares(room - share, Object.fromEntries(others.map(other => [other, mix.base[other]])))};
+  showMix();
+};
+$('#wave-mix-rows').onchange = event => {
+  if (event.target.type === 'range') {
+    mix.base = null;
+    return saveMix();
+  }
+  const name = event.target.closest('[data-source]').dataset.source;
+  mix.locked[event.target.checked ? 'add' : 'delete'](name);
+  showMix();
+};
+$('#wave-mix-even').onclick = () => {
+  mix.locked.clear();
+  mix.shares = splitShares(100, Object.fromEntries(Object.keys(mix.shares).map(name => [name, 1])));
+  showMix();
+  saveMix();
+};
+$('#wave-source').onchange = $('#wave-limit').oninput = showMix;
 async function loadWaveConfig() {
   const config = await api('/api/wave/config');
+  buildMix(config.sources, config.source_shares);
   wavePlaylist = {playlist_id: config.playlist_id, name: config.playlist_name, mode: 'wave'};
   const field = $('#wave-artists'), saved = config.artists.join('\n');
   /* Несохранённые правки не затираем. */
@@ -661,7 +731,8 @@ $('#wave-log-clear').onclick = async () => {
     toast(error.message, true);
   }
 };
-const waveOptions = () => ({limit: $('#wave-limit').value, level: $('#wave-level').value, source: $('#wave-source').value});
+const waveOptions = () => ({limit: $('#wave-limit').value, level: $('#wave-level').value, source: $('#wave-source').value,
+  ...($('#wave-source').value === 'all' && mix.shares ? {source_shares: mix.shares} : {})});
 /* Подбор с немедленным поиском идёт на сервере; страница только показывает его, в том числе после перезагрузки. */
 async function followRun(job) {
   setWaveBusy(true);

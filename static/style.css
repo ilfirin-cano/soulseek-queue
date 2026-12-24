@@ -116,6 +116,24 @@ progress::-webkit-progress-value{background:var(--green)}
 .lastfm-query-grid{margin-bottom:14px}
 .wave-artists{display:block;margin-top:14px}
 .wave-buttons{margin-top:12px}
+.wave-mix{min-width:0;margin:0 0 14px;padding:12px 16px 14px;border:1px solid var(--line-strong);border-radius:12px}
+.wave-mix[hidden]{display:none}
+.wave-mix legend{padding:0 6px;color:var(--muted);font-size:13px}
+.wave-mix [data-source=yandex]{--source:var(--amber)}
+.wave-mix [data-source=deezer]{--source:var(--violet)}
+.wave-mix [data-source=listenbrainz]{--source:var(--red)}
+.wave-mix [data-source=youtube]{--source:var(--green)}
+.wave-mix-bar{display:flex;height:10px;margin-bottom:10px;border-radius:6px;overflow:hidden;background:var(--field)}
+.wave-mix-bar span{flex:0 1 0;background:var(--source)}
+.wave-mix-row{display:grid;grid-template-columns:130px minmax(0,1fr) 130px auto;gap:4px 14px;align-items:center;min-height:38px;font-size:14px}
+.wave-mix-row strong{font-weight:600}
+.wave-mix-row strong::before{content:'';display:inline-block;width:9px;height:9px;margin-right:8px;border-radius:50%;background:var(--source)}
+.wave-mix-row input[type=range]{margin:0;padding:0;border:0;background:none;accent-color:var(--source);cursor:pointer}
+.wave-mix-row input[type=range]:disabled{opacity:.45;cursor:default}
+.wave-mix-row output{font-variant-numeric:tabular-nums}
+.wave-mix-row label{display:flex;align-items:center;gap:7px;cursor:pointer}
+.wave-mix-foot{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-top:8px}
+.wave-mix-foot .form-note{margin:0}
 .wave-progress{padding:18px 20px;margin-top:20px}
 .wave-progress ul{list-style:none;margin:10px 0 0;padding:0;font-size:13px;line-height:1.7;overflow-wrap:anywhere}
 #wave-active{color:var(--muted);min-height:9em}
@@ -170,6 +188,10 @@ dialog p{margin-top:10px;color:var(--muted)}
   h1{font-size:16px}
   .connection.bad{white-space:normal}
   .lastfm-config form,.lastfm-query-grid{grid-template-columns:minmax(0,1fr)}
+  .wave-mix-row{grid-template-columns:minmax(0,1fr) 116px;padding:8px 0}
+  .wave-mix-row output{text-align:right;white-space:nowrap;justify-self:end}
+  .wave-mix-row input[type=range]{grid-row:2;height:28px}
+  .wave-mix-foot{align-items:flex-end}
   .queue-heading,.recommendation-head{flex-direction:column;align-items:stretch}
   .queue-actions{justify-content:flex-start}
   .queue-actions>.primary,.composer-buttons>button{flex:1}

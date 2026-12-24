@@ -16,6 +16,7 @@ def get_config():
     return jsonify(artists=wave.artists(), history=wave.history_size(), navidrome=navidrome.configured(),
                    navidrome_off=all(navidrome.connection()) and not navidrome.enabled(),
                    history_share=wave.history_share(), seeds=wave.SEEDS,
+                   source_shares=wave.source_shares(), sources=list(wave.NAMES.items()),
                    playlist_id=wave.PLAYLIST_ID, playlist_name=wave.PLAYLIST_NAME, running=wave.current_run())
 
 
@@ -29,9 +30,11 @@ def put_config():
         share = int(share)
         if not 0 <= share <= 100:
             raise ValueError("Доля песен из прослушиваний — от 0 до 100 процентов.")
+        # Сначала проверяется всё, чтобы при ошибке не сохранилась половина настроек.
+        shares = wave.checked_shares(body["source_shares"]) if "source_shares" in body else wave.source_shares()
         names = wave.save_artists(names)
         save_settings({"wave_history_share": share})
-        return jsonify(artists=names, history_share=share)
+        return jsonify(artists=names, history_share=share, source_shares=wave.save_shares(shares))
     except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
 
@@ -65,7 +68,7 @@ def recommendations():
     body = json_body()
     try:
         return jsonify(wave.recommend(body.get("limit", 25), str(body.get("level", "known")), str(body.get("source", "auto")),
-                                      str(body.get("job") or "")[:64]))
+                                      body.get("source_shares"), str(body.get("job") or "")[:64]))
     except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
     except Exception:
@@ -79,7 +82,7 @@ def start():
     body = json_body()
     try:
         job, started = wave.start(body.get("limit", 25), str(body.get("level", "known")), str(body.get("source", "auto")),
-                                  bool(body.get("download", True)), str(body.get("job") or "")[:64])
+                                  bool(body.get("download", True)), str(body.get("job") or "")[:64], body.get("source_shares"))
     except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
     return jsonify(job=job, started=started, playlist_id=wave.PLAYLIST_ID, playlist_name=wave.PLAYLIST_NAME), 202

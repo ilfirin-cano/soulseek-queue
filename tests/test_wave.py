@@ -636,3 +636,93 @@ def test_history_log_is_read_by_pages(client):
     assert page["more"] and len(page["entries"]) == wave.LOG_PAGE and page["entries"][0]["text"] == str(wave.LOG_PAGE + 2)
     rest = client.get(f"/api/wave/log/history?before={page['entries'][-1]['id']}").json
     assert [row["text"] for row in rest["entries"]] == ["2", "1", "0"] and not rest["more"]
+
+
+# Все источники сразу
+
+def series(prefix, count=60, **extra):
+    return [song(f"{prefix} {n}", "Песня", **extra) for n in range(count)]
+
+
+def by_source(items):
+    counts = {}
+    for item in items:
+        name = item["artist"].split()[0]
+        counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
+def four(answers):
+    answers.update(yandex=series("Я"), deezer=series("Д"), listenbrainz=series("Л"), youtube=series("Ю", check=True))
+
+
+def test_split_keeps_total():
+    assert wave.split(25, {"a": 25, "b": 25, "c": 25, "d": 25}) == {"a": 7, "b": 6, "c": 6, "d": 6}
+    assert wave.split(10, {"a": 1, "b": 0, "c": 2}) == {"a": 3, "b": 0, "c": 7}
+    assert wave.split(0, {"a": 1}) == {"a": 0} and wave.split(5, {}) == {}
+
+
+@pytest.mark.parametrize("path", ["recommendations", "start"])
+def test_all_sources_follow_shares(client, answers, path):
+    four(answers)
+    body = {"limit": 20, "source": "all", "source_shares": {"yandex": 50, "deezer": 30, "listenbrainz": 0, "youtube": 20}}
+    reply = client.post(f"/api/wave/{path}", json=body).json
+    items = reply["items"] if path == "recommendations" else finished(client, reply["job"])["items"]
+    assert by_source(items) == {"Я": 10, "Д": 6, "Ю": 4}
+    assert "listenbrainz" not in answers["calls"]
+
+
+@pytest.mark.parametrize("path", ["recommendations", "start"])
+def test_shortage_is_shared_by_other_sources(client, answers, path):
+    four(answers)
+    answers["yandex"] = sources.SourceError("отказ", refused=True)
+    answers["deezer"] = series("Д", 2)
+    reply = client.post(f"/api/wave/{path}", json={"limit": 20, "source": "all"}).json
+    items = reply["items"] if path == "recommendations" else finished(client, reply["job"])["items"]
+    assert by_source(items) == {"Д": 2, "Л": 9, "Ю": 9}
+
+
+def test_any_source_is_queued_without_waiting_for_others(client, monkeypatch):
+    release = threading.Event()
+
+    def similar(source, artist, title, pick):
+        if source != "listenbrainz":
+            release.wait(10)
+        return series({"yandex": "Я", "deezer": "Д", "listenbrainz": "Л", "youtube": "Ю"}[source])
+    monkeypatch.setattr(sources, "similar", similar)
+    job = client.post("/api/wave/start", json={"limit": 8, "source": "all"}).json["job"]
+    try:
+        # Быстрый источник не ждёт остальных, но и не забирает их долю.
+        rows = queued(client, 2)
+        assert len(rows) == 2 and all(row["title"].startswith("Л ") for row in rows)
+    finally:
+        release.set()
+    assert by_source(finished(client, job)["items"]) == {"Я": 2, "Д": 2, "Л": 2, "Ю": 2}
+
+
+def test_all_sources_repeat_shown_and_reject_clips(client, answers):
+    answers["youtube"] = [song("Мусор", "Ролик", check=True), song("Эпидемия", "Песня", check=True)]
+    answers["deezer"] = series("Д", 3)
+    for _ in range(2):  # Во второй раз свежего нет, повторяется показанное.
+        assert {item["artist"] for item in ask(client, source="all").json["items"]} == {"Эпидемия", "Д 0", "Д 1", "Д 2"}
+    job = "job"
+    ask(client, source="all", job=job)
+    outcomes = {row["artist"]: row["outcome"] for row in client.get(f"/api/wave/variants/{job}").json["items"]}
+    assert outcomes["Мусор"] == "unverified" and outcomes["Эпидемия"] == "chosen"
+
+
+def test_all_sources_respect_artist_limit(client, answers):
+    for name in sources.NAMES:
+        answers[name] = [song("Louna", f"{name} {n}") for n in range(9)]
+    assert len(ask(client, source="all").json["items"]) == 2
+
+
+def test_source_shares_are_saved_and_checked(client, answers):
+    assert client.get("/api/wave/config").json["source_shares"] == {"yandex": 25, "deezer": 25, "listenbrainz": 25, "youtube": 25}
+    saved = client.put("/api/wave/config", json={"source_shares": {"yandex": 30, "deezer": 10}}).json
+    assert saved["source_shares"] == {"yandex": 75, "deezer": 25, "listenbrainz": 0, "youtube": 0}
+    client.put("/api/wave/config", json={"artists": ["Ария"]})
+    assert client.get("/api/wave/config").json["source_shares"]["yandex"] == 75
+    for bad in ({}, [], None, {"yandex": 0}, {"yandex": 101}, {"yandex": -1, "deezer": 9}, {"x": 1}, {"yandex": "x"}):
+        assert client.put("/api/wave/config", json={"source_shares": bad}).status_code == 400
+    assert ask(client, source="all", source_shares={"x": 1}).status_code == 400
