@@ -16,6 +16,8 @@ DEFAULTS = {
     "download_max_retries": int(os.environ.get("DOWNLOAD_MAX_RETRIES", "5")),
     "retry_enabled": os.environ.get("RETRY_ENABLED", "true").lower() == "true",
     "burst_searches": os.environ.get("BURST_SEARCHES", "false").lower() == "true",
+    # Забирать результаты поиска раньше и начинать «Мою волну» с быстрых файлов.
+    "fast_search": os.environ.get("FAST_SEARCH", "true").lower() == "true",
     "lastfm_api_key": os.environ.get("LASTFM_API_KEY", ""),
     "lastfm_shared_secret": os.environ.get("LASTFM_SHARED_SECRET", ""),
     "lastfm_username": os.environ.get("LASTFM_USERNAME", ""),
@@ -34,9 +36,15 @@ DEFAULTS = {
         "Nightwish", "Manntra", "Manowar")),
 }
 MAX_STALL_SECONDS = 86400
+# За частые поиски сервер Soulseek временно блокирует, поэтому их число за промежуток ограничено; 0 — без ограничения.
+SEARCH_LIMIT = int(os.environ.get("SEARCH_LIMIT", "34"))
+SEARCH_LIMIT_SECONDS = int(os.environ.get("SEARCH_LIMIT_SECONDS", "220"))
+WAVE_PLAYLIST_ID = "my_wave"
 AUDIO_EXTS = {".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wav", ".aiff", ".wma"}
 NAVIDROME_MUSIC_PATH = os.environ.get("NAVIDROME_MUSIC_PATH", "").strip()
 NAVIDROME_PLAYLIST_PATH = os.environ.get("NAVIDROME_PLAYLIST_PATH", "").strip()
+# Что сканировать в Navidrome: «номер библиотеки:папка», через запятую; пусто — всю библиотеку.
+NAVIDROME_SCAN_TARGETS = [part.strip() for part in os.environ.get("NAVIDROME_SCAN_TARGETS", "").split(",") if part.strip()]
 NAVIDROME_URL = os.environ.get("NAVIDROME_URL", "").strip().rstrip("/")
 NAVIDROME_USERNAME = os.environ.get("NAVIDROME_USERNAME", "").strip()
 NAVIDROME_PASSWORD = os.environ.get("NAVIDROME_PASSWORD", "")
@@ -45,7 +53,7 @@ DOWNLOAD_DESTINATION_PATH = os.environ.get("DOWNLOAD_DESTINATION_PATH", "").stri
 RECENT_PLAYLIST_ID = "recent_tracks"
 RECENT_PLAYLIST_NAME = "Похожие на недавние прослушивания"
 # Перенос готового файла повторяется с растущей паузой, примерно в течение суток.
-MAX_MOVE_ATTEMPTS = 30
+MAX_MOVE_ATTEMPTS = 34
 
 # Состояния трека, сгруппированные так, как их показывает интерфейс.
 SEARCHING = ("searching", "retrying", "sequential_searching")

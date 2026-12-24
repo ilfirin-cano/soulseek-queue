@@ -5,16 +5,19 @@ import time
 import uuid
 
 from . import state
-from .config import RUNNING_SEARCHES, sql_list
+from .config import RUNNING_SEARCHES, WAVE_PLAYLIST_ID, sql_list
 from .db import connect, get_track, settings, update_track
-from .downloads import candidate_fields, schedule_download
-from .matching import choose_file, rank_files
-from .slskd import api_request, search_responses, stop_search
+from .downloads import candidate_fields, needs_quick_start, schedule_download
+from .matching import choose_file, confident_file, quick_file, rank_files
+from .slskd import api_request, search_budget, search_responses, stop_search
 
 log = logging.getLogger("soulqueue")
 WAITING_STATUS = {1: "queued", 2: "retry_queued", 3: "sequential_queued"}
 RUNNING_STATUS = {1: "searching", 2: "retrying", 3: "sequential_searching"}
 KEPT_CANDIDATES = 20
+FIRST_TRACKS = 5
+# Через сколько секунд планировщику проснуться, если поиски придержаны ограничением частоты.
+budget_wait = None
 
 
 def _stopped_since(epoch):
@@ -56,8 +59,14 @@ def process_track(track_id):
             update_track(track_id, status=WAITING_STATUS[search_pass],
                          result="Поиск остановлен · трек оставлен в очереди", **timing())
 
-        search_id = str(uuid.uuid4())
         try:
+            excluded = json.loads(track["download_attempted_sources"] or "[]")
+        except (TypeError, ValueError):
+            excluded = []
+
+        def search(quick):
+            """Один поиск в slskd; None — трек удалён из очереди."""
+            search_id = str(uuid.uuid4())
             api_request("POST", "/searches", json={
                 "id": search_id, "searchText": track["query"], "searchTimeout": duration * 1000,
                 "responseLimit": 100, "fileLimit": 1000,
@@ -65,9 +74,29 @@ def process_track(track_id):
             kept = update_track(track_id, search_id=search_id)
             if not kept or _stopped_since(epoch):
                 stop_search(search_id)
-            if not kept:
+            return search_responses(search_id, duration, quick) if kept else None
+
+        try:
+            # Не найденное с первого раза ищем долго; быстрый поиск уже ничего не дал.
+            found = search(quick=cfg["fast_search"] and (not repeated or bool(track["download_retry_count"])))
+            if not found:
                 return
-            responses, search_state = search_responses(search_id, duration)
+            responses, search_state, early = found
+            ranked = rank_files(responses, track["title"], excluded)
+            best = confident_file(ranked, threshold / 100) if early else None
+            if early and not best and not _stopped_since(epoch):
+                update_track(track_id, search_id=None, result="Точного файла у свободного пира пока нет · полный поиск")
+                while not _stopped_since(epoch) and (wait := search_budget.take(urgent=True)):
+                    time.sleep(min(1, wait))
+                if not _stopped_since(epoch):
+                    found = search(quick=False)
+                    if not found:
+                        return
+                    users = {peer.get("username") for peer in found[0] if isinstance(peer, dict)}
+                    responses = [*found[0], *(peer for peer in responses
+                                              if isinstance(peer, dict) and peer.get("username") not in users)]
+                    search_state = found[1]
+                    ranked = rank_files(responses, track["title"], excluded)
         except Exception as exc:
             if _stopped_since(epoch):
                 back_to_queue()
@@ -85,12 +114,12 @@ def process_track(track_id):
             back_to_queue()
             return
 
-        try:
-            excluded = json.loads(track["download_attempted_sources"] or "[]")
-        except (TypeError, ValueError):
-            excluded = []
-        ranked = rank_files(responses, track["title"], excluded)
-        best = choose_file(ranked, threshold / 100)
+        race = None
+        if track["download_enabled"] and needs_quick_start(track, cfg):
+            quick = quick_file(ranked, max(threshold / 100, best["score"] - 0.05 if best else 0))
+            if quick:
+                best, race = quick, quick_file(ranked, quick["score"] - 0.05, (quick["username"],))
+        best = best or choose_file(ranked, threshold / 100)
         candidates = json.dumps(ranked[:KEPT_CANDIDATES], ensure_ascii=False)
         file_count = sum(len(peer.get("files") or []) for peer in responses if isinstance(peer, dict))
         summary = f"Ответили пользователей: {len(responses)} · файлов: {file_count} · похожих: {len(ranked)} · {search_state}"
@@ -107,7 +136,7 @@ def process_track(track_id):
         update_track(track_id, status="found", candidates=candidates, **candidate_fields(best), **timing(),
                      result=f"{summary} · совпадение {best['score']:.0%} (порог {threshold}%)")
         if track["download_enabled"]:
-            schedule_download(track_id)
+            schedule_download(track_id, race=race)
     except Exception as exc:
         log.exception("Search failed for %s", track_id)
         update_track(track_id, status="error", error=str(exc)[:400], search_started_at=None, search_id=None)
@@ -119,6 +148,7 @@ def process_track(track_id):
 
 def claim_tracks():
     """Выбрать треки на свободные места и пометить их занятыми."""
+    global budget_wait
     cfg = settings()
     with state.lock:
         with connect() as db:
@@ -133,35 +163,37 @@ def claim_tracks():
                         WHERE retry_track.batch_id=retry.batch_id AND retry_track.pass=2
                           AND retry_track.status IN ('retry_wait','retry_queued','claimed','retrying'))""")
                 running = db.execute(f"SELECT COUNT(*) FROM tracks WHERE status IN {sql_list(RUNNING_SEARCHES)}").fetchone()[0]
-                slots = max(0, cfg["concurrency"] - running)
+                # «Моя волна» идёт раньше остальной очереди, а новая волна — раньше прежней.
+                ready = db.execute("""SELECT id,batch_id,pass,playlist_id IS ? AS wave FROM tracks
+                    WHERE (status='queued' AND pass=1) OR (status='retry_queued' AND pass=2)
+                    ORDER BY wave DESC, pass, CASE WHEN playlist_id IS ? THEN -created ELSE created END, rowid
+                    LIMIT 40""", (WAVE_PLAYLIST_ID, WAVE_PLAYLIST_ID)).fetchall()
+
+                def first_tracks(batch_id):
+                    return [row["id"] for row in db.execute(
+                        "SELECT id FROM tracks WHERE batch_id=? ORDER BY created,rowid LIMIT ?", (batch_id, FIRST_TRACKS))]
+
                 rows = []
-                if slots:
-                    primary_count = db.execute("SELECT COUNT(*) FROM tracks WHERE status='queued' AND pass=1").fetchone()[0]
-                    if primary_count:
-                        effective_limit = cfg["concurrency"]
-                        queued = db.execute("SELECT id,batch_id FROM tracks WHERE status='queued' AND pass=1 ORDER BY created LIMIT ?", (slots + 5,)).fetchall()
-                        if cfg["burst_searches"] and cfg["concurrency"] <= 5 and queued:
-                            batch_id = queued[0]["batch_id"]
-                            first_five_open = db.execute("""SELECT COUNT(*) FROM (
-                                SELECT status FROM tracks WHERE batch_id=? AND pass=1 ORDER BY created LIMIT 5
-                            ) WHERE status IN ('queued','claimed','searching')""", (batch_id,)).fetchone()[0]
-                            if first_five_open:
-                                effective_limit = 5
-                                rows = db.execute("SELECT id FROM tracks WHERE status='queued' AND pass=1 AND batch_id=? ORDER BY created LIMIT ?", (batch_id, max(0, effective_limit-running))).fetchall()
-                        if not rows:
-                            rows = db.execute("SELECT id FROM tracks WHERE status='queued' AND pass=1 ORDER BY created LIMIT ?", (max(0, effective_limit-running),)).fetchall()
-                    else:
-                        rows = db.execute("SELECT id FROM tracks WHERE status='retry_queued' AND pass=2 ORDER BY created LIMIT ?", (slots,)).fetchall()
-                        if not rows and running == 0:
-                            rows = db.execute("SELECT id FROM tracks WHERE status='sequential_queued' AND pass=3 ORDER BY created LIMIT 1").fetchall()
+                if ready and cfg["burst_searches"] and cfg["concurrency"] <= FIRST_TRACKS and ready[0]["pass"] == 1:
+                    first = first_tracks(ready[0]["batch_id"])
+                    rows = [row for row in ready if row["pass"] == 1 and row["id"] in first][:max(0, FIRST_TRACKS - running)]
+                rows = rows or ready[:max(0, cfg["concurrency"] - running)]
+                if not ready and running == 0:
+                    rows = db.execute("SELECT id,batch_id,pass FROM tracks WHERE status='sequential_queued' AND pass=3 ORDER BY created LIMIT 1").fetchall()
+                claimed, budget_wait = [], None
                 for row in rows:
+                    wait = search_budget.take(urgent=row["pass"] == 1 and row["id"] in first_tracks(row["batch_id"]))
+                    if wait:
+                        budget_wait = wait
+                        break
                     db.execute("UPDATE tracks SET status='claimed',updated=? WHERE id=?", (time.time(), row["id"]))
-    return [row["id"] for row in rows]
+                    claimed.append(row["id"])
+    return claimed
 
 
 def scheduler():
     while True:
-        state.queue_event.wait()
+        state.queue_event.wait(budget_wait)
         with state.lock:
             state.scheduler_last_cycle_at = time.time()
         state.queue_event.clear()

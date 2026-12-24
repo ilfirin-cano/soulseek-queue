@@ -6,18 +6,25 @@ import time
 import requests
 
 from . import state
-from .config import DOWNLOADING, FINISHED, MAX_MOVE_ATTEMPTS, DOWNLOAD_DESTINATION_PATH, SLSKD_DOWNLOADS_PATH
+from .config import WAVE_PLAYLIST_ID, DOWNLOADING, FINISHED, MAX_MOVE_ATTEMPTS, DOWNLOAD_DESTINATION_PATH, SLSKD_DOWNLOADS_PATH, sql_list
 from .db import connect, get_track, settings, update_track
 from .files import find_completed_file, move_completed_file
+from .matching import spare_file
 from .playlists import sync_navidrome_playlist
-from .slskd import api_request, cancel_transfer, flatten_transfer_files, quote, same_file
+from .slskd import api_request, cancel_race, cancel_transfer, flatten_transfer_files, quote, same_file
 
 log = logging.getLogger("soulqueue")
 # Сколько ждать, прежде чем заново передать файл в slskd или признать передачу пропавшей.
 RESUBMIT_SECONDS = 20
 MISSING_SECONDS = 120
+QUICK_MOVE_ATTEMPTS = 5
 FAILED_STATES = ("failed", "errored", "cancelled", "timedout", "rejected", "aborted")
 missing_since = {}
+# Столько первых треков «Моей волны» берутся сжатыми и сразу у двух пиров.
+QUICK_START_TRACKS = 3
+# Начавшаяся передача считается слишком медленной, если за SLOW_AFTER секунд скорость ниже
+# SLOW_SPEED байт/с и до конца остаётся больше SLOW_REMAINING секунд.
+SLOW_AFTER, SLOW_SPEED, SLOW_REMAINING = 15, 50_000, 120
 
 
 def source_of(track):
@@ -71,6 +78,44 @@ def enqueue_download(track_id):
             state.enqueuing.discard(track_id)
 
 
+def enqueue_race(track_id):
+    """Попросить тот же трек у второго пира: останется тот, кто начнёт передачу первым."""
+    try:
+        track = get_track(track_id)
+        waiting = track["race"] if track else None
+        if not waiting:
+            return
+        race = json.loads(waiting)
+        download_id = None
+        try:
+            payload = api_request("POST", f"/transfers/downloads/{quote(race['username'])}",
+                                  json=[{"filename": race["filename"], "size": race["size"]}])
+            download_id = next((item.get("id") for item in flatten_transfer_files(payload, race["username"])
+                                if same_file(item.get("filename"), race["filename"])), None)
+        except requests.RequestException as exc:
+            log.info("Second source refused %s: %s", race["filename"], exc)
+        started = json.dumps({**race, "id": download_id, "requested": time.time()}, ensure_ascii=False) if download_id else None
+        if not replace_race(track_id, waiting, started) and download_id:
+            cancel_transfer(race["username"], race["filename"], download_id)
+    except Exception as exc:
+        log.warning("Could not enqueue second source for %s: %s", track_id, exc)
+
+
+def replace_race(track_id, old, new):
+    with connect() as db:
+        return db.execute("UPDATE tracks SET race=? WHERE id=? AND race=?", (new, track_id, old)).rowcount > 0
+
+
+def needs_quick_start(track, cfg):
+    """Первые скачиваемые треки «Моей волны»: музыка должна зазвучать как можно раньше."""
+    if not cfg["fast_search"] or track["playlist_id"] != WAVE_PLAYLIST_ID:
+        return False
+    with connect() as db:
+        started = db.execute(f"""SELECT COUNT(*) FROM tracks WHERE batch_id=? AND id<>?
+            AND status IN {sql_list((*DOWNLOADING, "downloaded"))}""", (track["batch_id"], track["id"])).fetchone()[0]
+    return started < QUICK_START_TRACKS
+
+
 def submit_enqueue(track_id):
     with state.enqueuing_lock:
         if track_id in state.enqueuing:
@@ -79,19 +124,77 @@ def submit_enqueue(track_id):
     state.download_pool.submit(enqueue_download, track_id)
 
 
-def schedule_download(track_id, candidate=None, allowed=("found", "download_error")):
-    """Начать скачивание выбранного источника (или candidate, если пользователь указал другой)."""
+def schedule_download(track_id, candidate=None, allowed=("found", "download_error"), race=None):
+    """Начать скачивание выбранного источника (или candidate, если пользователь указал другой).
+
+    race — второй источник, у которого файл запрашивается одновременно.
+    """
     values = candidate_fields(candidate) if candidate else {}
+    values["race"] = json.dumps(race, ensure_ascii=False) if race else None
     if not update_track(track_id, only_status=allowed, status="download_queuing", download_enabled=1,
                         download_id=None, download_state=None, download_state_since=None, download_percent=None,
                         download_requested_at=time.time(), error=None, result="Передача в slskd", **values):
         return False
     submit_enqueue(track_id)
+    if race:
+        state.download_pool.submit(enqueue_race, track_id)
     return True
 
 
+def parsed(value):
+    try:
+        return json.loads(value or "[]")
+    except (TypeError, ValueError):
+        return []
+
+
+def attempted_with(track, *sources):
+    """Список уже испробованных источников вместе с текущим."""
+    return [*parsed(track["download_attempted_sources"]),
+            *([user or "", str(name or "").replace("\\", "/")] for user, name in (source_of(track), *sources))]
+
+
+def spare_of(track, cfg):
+    """Запасной источник из уже найденных или None. Последняя попытка остаётся для нового поиска."""
+    if int(track["download_retry_count"] or 0) >= cfg["download_max_retries"] - 1:
+        return None
+    threshold = cfg["match_threshold"] if track["pass"] == 1 else cfg["retry_match_threshold"]
+    race = json.loads(track["race"] or "null")
+    attempted = attempted_with(track, *([(race["username"], race["filename"])] if race else []))
+    return spare_file(parsed(track["candidates"]), source_of(track), attempted, threshold / 100, needs_quick_start(track, cfg))
+
+
+def promote_race(track, race, reason):
+    """Сделать второй источник основным."""
+    return update_track(track["id"], only_status=DOWNLOADING, only_source=source_of(track), **candidate_fields(race),
+                        status="download_queued", download_id=race["id"], download_requested_at=race["requested"],
+                        download_state=None, download_state_since=None, download_percent=None, race=None, error=None,
+                        download_attempted_sources=json.dumps(attempted_with(track), ensure_ascii=False), result=reason)
+
+
+def settle_race(track, transfers):
+    """Оставить того из двух пиров, кто начал передачу первым; вернуть свежую запись."""
+    race = json.loads(track["race"] or "null")
+    if not race or not race.get("id"):
+        return track
+    transfer = find_transfer(track, transfers)
+    second = next((item for item in transfers if str(item.get("id")) == str(race["id"])), None)
+    first_status = classify(str(transfer.get("state"))) if transfer else None
+    second_status = classify(str(second.get("state"))) if second else None
+    if first_status in ("downloading", "downloaded") or second_status == "download_error":
+        if replace_race(track["id"], track["race"], None) and second_status != "download_error":
+            state.cleanup_pool.submit(cancel_race, track)
+    elif second_status in ("downloading", "downloaded") or (first_status == "download_error" and second_status):
+        # Ещё не переданный основной источник отменит себя сам, увидев, что файл сменился.
+        if promote_race(track, race, "Второй пир ответил быстрее") and transfer and first_status != "download_error":
+            state.cleanup_pool.submit(cancel_transfer, track["username"], track["filename"], transfer.get("id"))
+    else:
+        return track
+    return get_track(track["id"])
+
+
 def recover_download(track, transfer, reason, cancel=True):
-    """Отменить неудачный источник и отправить трек на поиск другого."""
+    """Отменить неудачный источник и взять запасной из уже найденных, а если их нет — искать заново."""
     guard = {"only_status": DOWNLOADING, "only_source": source_of(track)}
     if cancel:
         try:
@@ -102,22 +205,32 @@ def recover_download(track, transfer, reason, cancel=True):
             return False
     cfg = settings()
     retries = int(track["download_retry_count"] or 0)
+    race = json.loads(track["race"] or "null")
+    if race and race.get("id") and time.time() - race["requested"] < cfg["download_stall_seconds"]:
+        return promote_race(track, race, f"Переход ко второму пиру · {reason}")
+    if race:
+        state.cleanup_pool.submit(cancel_race, track)
     if retries >= cfg["download_max_retries"]:
         update_track(track["id"], **guard, status="download_error", download_state="Recovery limit reached",
-                     download_percent=None,
+                     download_percent=None, race=None,
                      result=f"Скачивание остановлено после {retries} повторов · {reason}", error=reason)
         return False
-    try:
-        attempted = json.loads(track["download_attempted_sources"] or "[]")
-    except (TypeError, ValueError):
-        attempted = []
-    attempted.append([track["username"] or "", str(track["filename"] or "").replace("\\", "/")])
-    next_pass = 2 if retries == 0 else 3
+    attempted = json.dumps(attempted_with(track, *([(race["username"], race["filename"])] if race else [])), ensure_ascii=False)
+    spare = spare_of(track, cfg)
+    if spare:
+        if not update_track(track["id"], **guard, **candidate_fields(spare), status="download_queuing", download_id=None,
+                            download_requested_at=time.time(), download_state=None, download_state_since=None,
+                            download_percent=None, download_attempted_sources=attempted, race=None,
+                            download_retry_count=retries + 1, error=None,
+                            result=f"Другой найденный источник ({retries + 1}/{cfg['download_max_retries']}) · {reason}"):
+            return False
+        submit_enqueue(track["id"])
+        return True
+    next_pass = 2 if retries == 0 or track["pass"] == 1 else 3
     if not update_track(track["id"], **guard, status="retry_queued" if next_pass == 2 else "sequential_queued",
                         **{"pass": next_pass}, download_id=None, download_requested_at=None, download_state=None,
                         download_state_since=None, download_percent=None,
-                        download_attempted_sources=json.dumps(attempted, ensure_ascii=False),
-                        download_retry_count=retries + 1,
+                        download_attempted_sources=attempted, race=None, download_retry_count=retries + 1,
                         result=f"Повторный поиск другого источника ({retries + 1}/{cfg['download_max_retries']}) · {reason}",
                         error=None):
         return False
@@ -189,6 +302,22 @@ def follow_transfer(track, transfer, cfg):
     elif transfer_state.casefold().startswith("queued, remotely"):
         if now - (track["download_requested_at"] or state_since) >= cfg["download_stall_seconds"]:
             recover_download(track, transfer, f"пир не начал передачу за {cfg['download_stall_seconds']} сек")
+    elif status == "downloading" and cfg["fast_search"]:
+        replace_slow(track, transfer, cfg, now - state_since)
+
+
+def replace_slow(track, transfer, cfg, elapsed):
+    """Сменить пира, если файл будет качаться слишком долго, а рядом есть заметно более быстрый."""
+    received, size = transfer.get("bytesTransferred"), transfer.get("size") or track["filesize"]
+    if elapsed < SLOW_AFTER or not isinstance(received, (int, float)) or not size:
+        return
+    speed = received / elapsed
+    # Не больше двух замен: если медленный наш канал, перебор пиров не поможет.
+    if speed >= SLOW_SPEED or (size - received) / max(speed, 1) <= SLOW_REMAINING or int(track["download_retry_count"] or 0) >= 2:
+        return
+    spare = spare_of(track, cfg)
+    if spare and (spare.get("speed") or 0) > max(SLOW_SPEED, speed * 3):
+        recover_download(track, transfer, f"скорость {speed / 1000:.0f} КБ/с")
 
 
 def poll_transfers():
@@ -204,6 +333,9 @@ def poll_transfers():
     transfers = flatten_transfer_files(api_request("GET", "/transfers/downloads", params={"includeRemoved": "true"}))
     for track in pending:
         try:
+            track = settle_race(track, transfers)
+            if not track or track["status"] not in DOWNLOADING:
+                continue
             transfer = find_transfer(track, transfers)
             if transfer:
                 missing_since.pop(track["id"], None)
@@ -232,7 +364,10 @@ def move_pending_files():
             AND COALESCE(local_path,'')=''""", (MAX_MOVE_ATTEMPTS,)).fetchall()
     moved = False
     for track in pending:
-        if time.time() - track["updated"] >= min(3600, 5 * 2 ** min(track["move_attempts"], 10)):
+        # slskd перекладывает готовый файл чуть позже, чем сообщает о завершении, поэтому сначала ждём недолго.
+        attempts = track["move_attempts"]
+        pause = 1 if attempts <= QUICK_MOVE_ATTEMPTS else min(3600, 5 * 2 ** min(attempts - QUICK_MOVE_ATTEMPTS, 10))
+        if time.time() - track["updated"] >= pause:
             moved = bool(move_completed_file(track)) or moved
     if moved:
         sync_navidrome_playlist()
@@ -244,7 +379,7 @@ def move_monitor():
             move_pending_files()
         except Exception as exc:
             log.warning("Moving completed files failed: %s", exc)
-        time.sleep(5)
+        time.sleep(1)
 
 
 def retry_track(track_id, query=None):

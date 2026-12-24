@@ -15,6 +15,9 @@ VERSION_WORDS = {"karaoke", "караоке", "instrumental", "минус", "м�
 FEATURING = re.compile(r"[\(\[]?\b(?:feat|ft|featuring)\b\.?\s.*$", re.IGNORECASE)
 SEPARATOR = re.compile(r"\s+[-–—]\s+|\s*[–—]\s*")
 FUZZY_MINIMUM = 0.8
+CONFIDENT_SCORE = 0.7
+# Насколько совпадение может уступать лучшему, чтобы файл считался той же записью.
+SAME_MATCH = 0.1
 
 
 def words(value):
@@ -134,6 +137,7 @@ def rank_files(responses, title, excluded_sources=None):
                 "length": int(number(file.get("length"))) or None,
                 "free_slot": bool(peer.get("hasFreeUploadSlot") or number(peer.get("freeUploadSlots")) > 0),
                 "queue": int(number(peer.get("queueLength"))),
+                "speed": int(number(peer.get("uploadSpeed"))),
             }))
     ranked.sort(key=lambda item: item[0], reverse=True)
     return [item for _, item in ranked]
@@ -142,3 +146,32 @@ def rank_files(responses, title, excluded_sources=None):
 def choose_file(ranked, threshold):
     """Лучший источник среди прошедших порог (threshold — доля 0…1)."""
     return next((item for item in ranked if item["score"] >= threshold), None)
+
+
+def confident_file(ranked, threshold):
+    """Файл, ради которого не стоит ждать конца поиска: точный, не хуже 192 кбит/с, у свободного пира."""
+    closest = max((item["score"] for item in ranked), default=0)
+    minimum = max(threshold, CONFIDENT_SCORE, closest - SAME_MATCH)
+    return next((item for item in ranked if item["score"] >= minimum and item["free_slot"]
+                 and (item["bitrate"] or 192) >= 192), None)
+
+
+def quick_file(ranked, threshold, exclude_users=()):
+    """Сжатый файл хорошего качества у самого быстрого свободного пира, если совпадение не хуже лучшего."""
+    closest = max((item["score"] for item in ranked), default=0)
+    minimum = max(threshold, closest - 0.05)
+    options = [item for item in ranked if item["score"] >= minimum and item["free_slot"]
+               and (item["bitrate"] or 0) >= 256 and item["username"] not in exclude_users
+               and os.path.splitext(item["filename"])[1].lower() not in LOSSLESS_EXTS]
+    return max(options, key=lambda item: item.get("speed") or 0, default=None)
+
+
+def spare_file(ranked, current, attempted, threshold, quick=False):
+    """Запасной источник из прежнего поиска: другой свободный пир и почти то же совпадение."""
+    users = {str(source[0]).casefold() for source in [*attempted, current]}
+    chosen = next((item["score"] for item in ranked if (item["username"], item["filename"]) == tuple(current)), None)
+    closest = max((item["score"] for item in ranked), default=0)
+    minimum = max(threshold, (closest if chosen is None else chosen) - SAME_MATCH)
+    options = [item for item in ranked if item["score"] >= minimum and item["free_slot"]
+               and str(item["username"]).casefold() not in users]
+    return (quick and quick_file(options, minimum)) or next(iter(options), None)

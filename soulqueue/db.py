@@ -36,6 +36,7 @@ ADDED_COLUMNS = {
     "download_percent": "REAL",
     "bitrate": "INTEGER",
     "candidates": "TEXT NOT NULL DEFAULT '[]'",
+    "race": "TEXT",
 }
 
 
@@ -146,7 +147,7 @@ def settings():
         result[key] = int(result[key])
     result["download_stall_seconds"] = max(1, min(config.MAX_STALL_SECONDS, result["download_stall_seconds"]))
     result["download_max_retries"] = max(1, min(5, result["download_max_retries"]))
-    for key in ("retry_enabled", "burst_searches", "paused"):
+    for key in ("retry_enabled", "burst_searches", "fast_search", "paused"):
         result[key] = result[key].lower() == "true"
     return result
 

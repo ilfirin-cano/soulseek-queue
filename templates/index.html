@@ -13,7 +13,7 @@
     <div class="brand"><span class="logo" aria-hidden="true">♫</span><h1>Треклист <span>→</span> slskd</h1></div>
     <div class="top-actions">
       <span class="connection" id="connection" role="status">Подключение…</span>
-      <span class="version-label">v0.14</span>
+      <span class="version-label">v0.15</span>
       <button class="icon-button" id="settings-open" aria-label="Настройки" aria-expanded="false" aria-controls="settings-panel" title="Настройки">⚙</button>
     </div>
   </header>
@@ -200,6 +200,7 @@
     </div>
     <label>Минимальное совпадение, %<input name="match_threshold" type="number" min="10" max="90" required><small>Меньше — шире отбор, но выше риск неточного файла.</small></label>
     <label class="toggle-row"><span>Ускорить начало<small>Первые пять поисков запускаются вместе, если обычный лимит не выше 5.</small></span><input name="burst_searches" type="checkbox"></label>
+    <label class="toggle-row"><span>Быстрый поиск<small>Не ждать конца поиска, если уже найден точный файл у свободного пира. «Моя волна» начинается с быстрых MP3.</small></span><input name="fast_search" type="checkbox"></label>
     <h3>Повторный поиск</h3>
     <label class="toggle-row"><span>Искать ненайденное ещё раз<small>После первого прохода всего списка.</small></span><input name="retry_enabled" type="checkbox"></label>
     <div class="form-grid">
@@ -207,7 +208,7 @@
       <label>Совпадение, %<input name="retry_match_threshold" type="number" min="10" max="90" required></label>
     </div>
     <h3>Скачивание</h3>
-    <label>Сколько ждать очереди у пира, сек<input name="download_stall_seconds" type="number" min="1" max="86400" required><small>Затем приложение ищет другой источник. Меньше — быстрее, больше — выше шанс дождаться лучшего файла.</small></label>
+    <label>Сколько ждать очереди у пира, сек<input name="download_stall_seconds" type="number" min="1" max="86400" required><small>Затем приложение берёт другой источник. Меньше — быстрее, больше — выше шанс дождаться лучшего файла.</small></label>
     <label>Сколько раз менять источник<input name="download_max_retries" type="number" min="1" max="5" required></label>
     <button class="primary full">Сохранить настройки</button>
   </form>

@@ -9,7 +9,7 @@ from .config import DOWNLOADING, FINISHED, MAX_STALL_SECONDS, RUNNING_SEARCHES, 
 from .db import connect, get_track, save_settings, settings
 from .downloads import retry_track, schedule_download
 from .playlists import queue_recommendations
-from .slskd import abandon, cancel_transfer, stop_search
+from .slskd import abandon, cancel_race, cancel_transfer, stop_search
 
 bp = Blueprint("queue", __name__)
 LIST_COLUMNS = """id,title,query,status,pass,result,username,filename,filesize,bitrate,error,created,updated,
@@ -167,6 +167,7 @@ def download_one(track_id):
         return jsonify(error="Сейчас для этого трека нельзя начать скачивание."), 409
     if track["status"] in ("download_queued", "downloading"):
         state.cleanup_pool.submit(cancel_transfer, track["username"], track["filename"], track["download_id"])
+        state.cleanup_pool.submit(cancel_race, track)
     return jsonify(ok=True)
 
 
@@ -319,7 +320,7 @@ def put_settings():
                                ("match_threshold", 10, 90), ("retry_match_threshold", 10, 90),
                                ("download_stall_seconds", 1, MAX_STALL_SECONDS), ("download_max_retries", 1, 5)):
             values[key] = max(low, min(high, int(body.get(key, current[key]))))
-        for key in ("retry_enabled", "burst_searches"):
+        for key in ("retry_enabled", "burst_searches", "fast_search"):
             values[key] = str(bool(body.get(key, current[key]))).lower()
         if not values["slskd_url"].startswith(("http://", "https://")):
             raise ValueError("Укажите адрес slskd с http:// или https://")

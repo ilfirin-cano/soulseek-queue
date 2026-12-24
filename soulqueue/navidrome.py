@@ -7,7 +7,7 @@ import uuid
 import requests
 
 from . import state
-from .config import NAVIDROME_PASSWORD, NAVIDROME_URL, NAVIDROME_USERNAME
+from .config import NAVIDROME_PASSWORD, NAVIDROME_SCAN_TARGETS, NAVIDROME_URL, NAVIDROME_USERNAME
 from .db import settings
 
 log = logging.getLogger("soulqueue")
@@ -71,9 +71,9 @@ def navidrome_scan_monitor():
         state.navidrome_scan_event.clear()
         try:
             while navidrome_call("getScanStatus").get("scanStatus", {}).get("scanning"):
-                time.sleep(2)
-            navidrome_call("startScan")
+                time.sleep(0.5)
+            navidrome_call("startScan", **({"target": NAVIDROME_SCAN_TARGETS} if NAVIDROME_SCAN_TARGETS else {}))
             while navidrome_call("getScanStatus").get("scanStatus", {}).get("scanning"):
-                time.sleep(2)
+                time.sleep(0.5)
         except Exception as exc:
             log.warning("Could not refresh Navidrome after playlist update: %s", exc)

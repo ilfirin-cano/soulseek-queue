@@ -23,6 +23,7 @@ class FakeSlskd:
     """Заменяет requests.request: отвечает как slskd и запоминает вызовы."""
 
     def __init__(self):
+        self.search = {"state": "Completed, TimedOut"}
         self.calls, self.transfers, self.responses = [], [], []
         self.enqueue_status, self.offline = 201, False
 
@@ -41,7 +42,7 @@ class FakeSlskd:
         elif path.endswith("/responses"):
             payload = self.responses
         elif method == "GET" and path.startswith("/searches/"):
-            payload = {"state": "Completed, TimedOut"}
+            payload = self.search() if callable(self.search) else self.search
         response._content = requests.compat.json.dumps(payload).encode() if payload is not None else b""
         return response
 
@@ -62,7 +63,7 @@ def slskd(monkeypatch):
 def client(slskd, monkeypatch):
     import shutil
 
-    from soulqueue import create_app, downloads, state
+    from soulqueue import create_app, downloads, slskd as slskd_client, state
     for path in BASE.glob("tracks.db*"):
         path.unlink()
     for name in ("downloads", "playlists"):
@@ -72,6 +73,7 @@ def client(slskd, monkeypatch):
         monkeypatch.setattr(state, pool, Immediate())
     monkeypatch.setattr("soulqueue.slskd.time.sleep", lambda seconds: None)
     state.slskd_error = None
+    slskd_client.search_budget.times.clear()
     downloads.missing_since.clear()
     return create_app(start_workers=False).test_client()
 

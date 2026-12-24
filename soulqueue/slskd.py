@@ -1,5 +1,6 @@
 """Клиент slskd."""
 import contextlib
+import json
 import logging
 import random
 import threading
@@ -8,11 +9,18 @@ import time
 import requests
 
 from . import state
+from .config import SEARCH_LIMIT, SEARCH_LIMIT_SECONDS
 from .db import settings
 
 log = logging.getLogger("soulqueue")
 search_post_lock = threading.Lock()
-download_post_lock = threading.Lock()
+# Передача файла ждёт ответа пира; slskd принимает две таких просьбы сразу, и одна медленная не держит остальные.
+download_post_lock = threading.BoundedSemaphore(2)
+# Когда при быстром поиске хватит ждать: столько ответов или столько секунд без новых.
+ENOUGH_RESPONSES = 30
+QUIET_SECONDS = 3
+STOP_SECONDS = 15
+QUEUE_SECONDS = 600
 
 
 def quote(value):
@@ -55,21 +63,79 @@ def api_request(method, path, **kwargs):
             return response.json() if response.content else None
 
 
-def search_responses(search_id, duration):
-    deadline = time.monotonic() + duration + 60
-    last_state = "unknown"
-    while time.monotonic() < deadline:
+def _collected(search_id, search):
+    """Ответы завершённого поиска: slskd сохраняет их чуть позже, чем меняет состояние, вместе с endedAt."""
+    if "endedAt" not in search:
+        time.sleep(1)
+    else:
+        for _ in range(8):
+            if search.get("endedAt"):
+                break
+            time.sleep(0.25)
+            search = api_request("GET", f"/searches/{search_id}") or {}
+    responses = api_request("GET", f"/searches/{search_id}/responses")
+    if isinstance(responses, dict):
+        responses = responses.get("responses", responses.get("items", responses.get("data", [])))
+    return responses or []
+
+
+def search_responses(search_id, duration, quick=False):
+    """Дождаться поиска; вернуть (ответы, состояние, остановлен ли раньше срока).
+
+    slskd отдаёт ответы только у завершённого поиска, но их число видно сразу. При quick поиск
+    останавливается, когда ответов достаточно или новые перестали приходить.
+    """
+    started = changed = time.monotonic()
+    deadline = started + duration + 60
+    count, early, stopping = 0, False, False
+    while True:
         search = api_request("GET", f"/searches/{search_id}") or {}
         last_state = str(search.get("state", "unknown"))
         normalized = last_state.casefold()
         if "completed" in normalized or "failed" in normalized or "cancelled" in normalized:
-            time.sleep(1)
-            responses = api_request("GET", f"/searches/{search_id}/responses")
-            if isinstance(responses, dict):
-                responses = responses.get("responses", responses.get("items", responses.get("data", [])))
-            return responses or [], last_state
-        time.sleep(1)
-    raise TimeoutError(f"slskd did not finish search within {duration + 60}s (state: {last_state})")
+            return _collected(search_id, search), last_state, early
+        now = time.monotonic()
+        if ("queued" in normalized or "requested" in normalized) and not stopping and now - started < QUEUE_SECONDS:
+            # Поиск ещё не отправлен в сеть: это ожидание внутри slskd, а не зависание.
+            deadline = now + duration + 60
+        received = search.get("responseCount") or 0
+        if received != count:
+            count, changed = received, now
+        if now >= deadline:
+            if stopping:
+                raise TimeoutError(f"slskd did not finish search within {round(now - started)}s (state: {last_state})")
+            stop_search(search_id)
+            stopping, deadline = True, now + STOP_SECONDS
+        elif quick and not stopping and count and (count >= ENOUGH_RESPONSES or now - changed >= QUIET_SECONDS):
+            stop_search(search_id)
+            early, stopping, deadline = True, True, now + STOP_SECONDS
+        time.sleep(0.25 if stopping else 0.5)
+
+
+class SearchBudget:
+    """Сколько поисков можно начать, чтобы сервер Soulseek не заблокировал за частые запросы."""
+
+    def __init__(self, limit, seconds):
+        self.limit, self.seconds = limit, seconds
+        # Запас для первых треков нового списка: длинная очередь его не занимает.
+        self.common_limit = max(1, limit - limit // 4)
+        self.times, self.lock = [], threading.Lock()
+
+    def take(self, urgent=False):
+        """Занять место для поиска. Вернуть 0 или число секунд, через которое стоит повторить."""
+        if self.limit <= 0:
+            return 0
+        now = time.monotonic()
+        with self.lock:
+            self.times = [moment for moment in self.times if now - moment < self.seconds]
+            limit = self.limit if urgent else self.common_limit
+            if len(self.times) < limit:
+                self.times.append(now)
+                return 0
+            return max(0.1, self.times[len(self.times) - limit] + self.seconds - now)
+
+
+search_budget = SearchBudget(SEARCH_LIMIT, SEARCH_LIMIT_SECONDS)
 
 
 def flatten_transfer_files(value, username=None):
@@ -114,9 +180,20 @@ def cancel_transfer(username, filename, download_id=None):
                 raise
 
 
+def cancel_race(row):
+    """Отменить второй источник, если он уже передан в slskd (ещё не переданный отменит себя сам)."""
+    race = json.loads(row["race"] or "null")
+    if race and race.get("id"):
+        try:
+            cancel_transfer(race["username"], race["filename"], race["id"])
+        except requests.RequestException as exc:
+            log.warning("Could not cancel second source %s: %s", race["filename"], exc)
+
+
 def abandon(rows):
     """Остановить в slskd поиски и передачи записей, удалённых из очереди."""
     for row in rows:
+        cancel_race(row)
         if row["status"] in ("searching", "retrying", "sequential_searching") and row["search_id"]:
             stop_search(row["search_id"])
         elif row["status"] in ("download_queued", "downloading"):

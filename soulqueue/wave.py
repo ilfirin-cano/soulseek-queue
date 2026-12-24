@@ -10,11 +10,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor, wait
 
 from . import navidrome, wave_sources
+from .config import WAVE_PLAYLIST_ID
 from .db import connect, save_settings, settings
 from .wave_sources import NAMES, SourceError, norm, track_key
 
 log = logging.getLogger("soulqueue")
-PLAYLIST_ID = "my_wave"
+PLAYLIST_ID = WAVE_PLAYLIST_ID
 PLAYLIST_NAME = "Моя волна"
 RESERVES = ("deezer", "listenbrainz", "youtube")
 LEVELS = ("known", "mixed", "rare")
