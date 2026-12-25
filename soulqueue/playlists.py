@@ -1,5 +1,6 @@
 """Плейлисты рекомендаций: хранение, постановка в очередь и файлы M3U."""
 import hashlib
+import json
 import logging
 import os
 import pathlib
@@ -282,20 +283,43 @@ def hide_entries(ids):
     sync_navidrome_playlist()
 
 
-def start_request(run, at):
-    """Освободить «Волну по запросу» для подбора run, начатого в at. Повторный вызов для того же подбора ничего не меняет.
+def start_request(run, at, about=None):
+    """Освободить «Волну по запросу» для подбора run о about, начатого в at. Повторный вызов для того же подбора ничего не меняет.
 
     Прежние треки уходят из плейлиста, а те, что ещё не начали искаться, — и из очереди. Файлы остаются.
     """
     if run and settings()["wave_request_run"] == run:
         return
     entries = _playlist_entries(REQUEST_PLAYLIST_ID)
-    save_settings({"wave_request_run": run, "wave_request_from": at})
+    # Прослушанное до начала волны к ней не относится, поэтому отсчёт для автопополнения идёт с at.
+    save_settings({"wave_request_run": run or uuid.uuid4().hex, "wave_request_from": at,
+                   "wave_request_about": json.dumps(about, ensure_ascii=False) if about else "",
+                   "wave_request_last_heard": at, "wave_request_tries": 0})
     waiting = sql_list(status for status in STATUS_GROUPS["waiting"] if status != "claimed")
     with state.lock, connect() as db:
         db.execute(f"DELETE FROM tracks WHERE playlist_id=? AND created<? AND status IN {waiting}", (REQUEST_PLAYLIST_ID, at))
     if entries:
         hide_entries([entry["id"] for entry in entries])
+
+
+def request_wave():
+    """(номер, о чём) текущей «Волны по запросу»; о чём — None, если волны нет или она начата до появления автопополнения."""
+    saved = settings()
+    try:
+        about = json.loads(saved["wave_request_about"] or "null")
+    except ValueError:
+        about = None
+    return saved["wave_request_run"], about
+
+
+def request_heard(limit):
+    """Недавно прослушанные треки текущей «Волны по запросу», последние сверху, и те, что уже ушли из плейлиста: (исполнитель, название)."""
+    with connect() as db:
+        rows = db.execute("""SELECT title FROM playlist_entries WHERE playlist_id=:playlist AND created>=:at AND heard_at>=:at
+            ORDER BY heard_at DESC LIMIT :limit""",
+                          {"playlist": REQUEST_PLAYLIST_ID, "at": float(settings()["wave_request_from"]), "limit": limit}).fetchall()
+    parts = [re.split(r"\s+[-–—]\s+", row["title"], maxsplit=1) for row in rows]
+    return [tuple(part) for part in parts if len(part) == 2]
 
 
 def append_navidrome_playlist_entry(track, local_path):

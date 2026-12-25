@@ -22,6 +22,7 @@ PLAYLIST_NAME = "Моя волна"
 REQUEST_NAME = "Волна по запросу"
 KINDS = ("track", "artist", "starred")   # волна по треку, по исполнителю, по избранному
 NEAR = 8            # от стольких лучших находок волна по запросу расходится дальше
+RECENT_SEEDS = 5    # от стольких случайных прослушанных треков подбирается половина пополнения
 OWN_SHARE = 4       # в волне по исполнителю каждая четвёртая песня его собственная
 STARRED_ALBUMS = 10  # из стольких случайных любимых альбомов берётся по песне
 RESERVES = ("deezer", "listenbrainz", "youtube")
@@ -948,25 +949,30 @@ def any_run():
     return current_run(REQUEST_PLAYLIST_ID) or current_run()
 
 
-def start(limit=25, level="known", source="auto", download=True, job_id=None, shares=None, about=None):
+def start(limit=25, level="known", source="auto", download=True, job_id=None, shares=None, about=None, recent=None):
     """Подбирать в фоне и сразу отправлять найденное в очередь. Вернуть (номер, новый ли это подбор).
 
     Повторная команда во время подбора не запускает второй: плеер может прислать её несколько раз.
     Волна о другом треке или исполнителе заменяет ту, что ещё подбирается.
+    recent — это пополнение волны job_id о about, а в нём прослушанные из неё треки. Ни одну волну оно не заменяет,
+    а новый заказ прекращает его, даже если он о том же.
     """
     options, about = checked(limit, level, source, shares), checked_about(about)
     playlist_id = playlist_of(about)[0]
     key = job_id or uuid.uuid4().hex
     with running_lock:
         before = running.get(playlist_id)
-        if before and before["about"] == about:
+        if before and (recent is not None or before["about"] == about and not before["refill"]):
             return before["key"], False
-        running[playlist_id] = {"key": key, "about": about}
+        running[playlist_id] = {"key": key, "about": about, "refill": recent is not None}
     try:
         with state.lock:
             epoch = state.stop_epoch
-        portions.begin(key)
-        threading.Thread(target=run, args=(key, start_job(key, about), options, download, epoch, about), daemon=True).start()
+        if recent is None:
+            portions.begin(key)
+        else:
+            portions.reopen(key)
+        threading.Thread(target=run, args=(key, start_job(key, about), options, download, epoch, about, recent), daemon=True).start()
     except Exception:
         finish_run(playlist_id, key)
         raise
@@ -979,7 +985,7 @@ def finish_run(playlist_id, key):
             del running[playlist_id]
 
 
-def run(key, job, options, download, epoch, about=None):
+def run(key, job, options, download, epoch, about=None, recent=None):
     batch, (playlist_id, title) = (str(uuid.uuid4()), time.time()), playlist_of(about)
 
     def send(items):
@@ -987,12 +993,14 @@ def run(key, job, options, download, epoch, about=None):
         with store_lock:
             with state.lock:
                 stopped = state.stop_epoch != epoch
-            if stopped or current_run(playlist_id) != key:
+            # Выбранное вручную тоже начинает волну заново, но подбором не числится.
+            replaced = current_run(playlist_id) != key or recent is not None and settings()["wave_request_run"] != key
+            if stopped or replaced:
                 job.note("Поиск остановлен, подбор прекращён" if stopped else "Начата другая волна, этот подбор прекращён")
                 return False
             items = [described(item) for item in items]
             if about:
-                playlists.start_request(key, batch[1])
+                playlists.start_request(key, batch[1], about)
             name = playlists.unique_playlist_name(title, playlist_id)
             # Плейлист хранит весь текущий список, поэтому каждый раз записывается вместе с уже переданным.
             stored = playlists.store_recommendation_playlist([*job.items, *items], playlist_id, name, "wave")
@@ -1005,7 +1013,7 @@ def run(key, job, options, download, epoch, about=None):
         return True
 
     try:
-        result = recommend(*options, job=job, send=send, about=about)
+        result = recommend(*options, job=job, send=send, about=about, recent=recent)
         result.pop("items")
         job.result = result
     except ValueError as exc:
@@ -1079,12 +1087,17 @@ class Weave:
             self.own = []
 
 
-def recommend(limit=25, level="known", source="auto", shares=None, job_id=None, job=None, send=None, about=None):
-    """Подобрать треки. Без send ничего не ищет в Soulseek и не ставит в очередь. about — волна по треку, исполнителю или избранному."""
+def recommend(limit=25, level="known", source="auto", shares=None, job_id=None, job=None, send=None, about=None, recent=None):
+    """Подобрать треки. Без send ничего не ищет в Soulseek и не ставит в очередь. about — волна по треку, исполнителю или избранному.
+
+    recent — прослушанные треки этой волны: вторая половина списка подбирается похожей на случайные из них.
+    """
     limit, level, source, shares = checked(limit, level, source, shares)
     about = checked_about(about)
     job, notes, share = job or start_job(job_id, about), [], history_share()
     kind = about["kind"] if about else None
+    recent = random.sample(recent, min(RECENT_SEEDS, len(recent))) if recent else []
+    goal = (limit + 1) // 2 if recent else limit   # столько подбирается от исходного трека
     job.begin("Читаю историю прослушиваний")
     with connect() as db:
         history = [tuple(row) for row in db.execute("SELECT artist,title,plays,last_played FROM wave_history ORDER BY plays DESC")]
@@ -1121,7 +1134,7 @@ def recommend(limit=25, level="known", source="auto", shares=None, job_id=None, 
     job.excluded, job.shown = keys, shown
     if kind == "artist":
         job.begin("Ищу песни исполнителя")
-        own, seeds = own_part(about["artist"], source, shares, level, limit, keys, shown, job)
+        own, seeds = own_part(about["artist"], source, shares, level, goal, keys, shown, job)
     job.note("Отталкиваюсь от: " + ", ".join(map(label, seeds)))
     job.begin("Спрашиваю источники о похожем")
     pools = {"seeds": ThreadPoolExecutor(WORKERS), "inner": ThreadPoolExecutor(24)}
@@ -1163,16 +1176,21 @@ def recommend(limit=25, level="known", source="auto", shares=None, job_id=None, 
         if kind in ("track", "artist"):
             # Сначала самое близкое, без повторов показанного; затем похожее на лучшие находки.
             # В волне по треку им оставлена половина списка, по исполнителю — только недобор.
-            near = (limit + 1) // 2 if kind == "track" else limit
+            # При пополнении прослушанные треки уже дают разнообразие, и от исходного берётся только близкое.
+            near = (limit + 1) // 2 if kind == "track" else goal
             chosen = ask_about(seeds, near, keys | set(shown), {}, own) if len(own) < near else own
-            if len(chosen) < limit and not weave.stopped:
+            if len(chosen) < goal and not weave.stopped:
                 further = neighbours(job, chosen[len(own):], about["artist"])
                 if further:
                     job.note("Иду дальше от находок: " + ", ".join(map(label, further)))
                 seeds = seeds + further
-                chosen = ask_about(seeds, limit, keys, shown, chosen)
+                chosen = ask_about(seeds, goal, keys, shown, chosen)
         else:
-            chosen = ask_about(seeds, limit, keys, shown)
+            chosen = ask_about(seeds, goal, keys, shown)
+        if recent and not weave.stopped:
+            job.note("Вторая половина — похожее на прослушанное в этой волне: " + ", ".join(map(label, recent)))
+            seeds = seeds + recent
+            chosen = ask_about(recent, limit, keys, shown, chosen)
         if late:
             notes.append("Часть источников отвечала слишком долго, список собран без них.")
         if send:

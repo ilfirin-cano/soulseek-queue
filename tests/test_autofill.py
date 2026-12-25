@@ -13,7 +13,9 @@ HOUR = 3600
 def clean(client):
     wave.running.clear()
     routes_player.logged.clear()
-    autofill.current.update(id=None, at=0.0, error=None, caught_up=False, gave_up=False)
+    autofill.current.update(error=None, caught_up=False)
+    autofill.MINE.reset()
+    autofill.REQUEST.reset()
 
 
 @pytest.fixture
@@ -84,7 +86,7 @@ def test_downloads_under_way_count_until_they_get_old(plays, orders, fill, add_t
         conn.execute("UPDATE tracks SET created=?", (time.time() - HOUR,))
     autofill.check()
     assert len(orders) == 1
-    autofill.current["at"] = 0
+    autofill.MINE.at = 0
     for n in range(30):
         add_track(f"x{n}", playlist_id="my_wave", status="retry_wait")
     autofill.check()
@@ -94,7 +96,7 @@ def test_downloads_under_way_count_until_they_get_old(plays, orders, fill, add_t
 def test_orders_stop_without_listening_and_survive_restart(plays, orders, fill):
     fill(3)
     for _ in range(5):
-        autofill.current["at"] = 0
+        autofill.MINE.at = 0
         db.init_db()
         autofill.check()
     assert len(orders) == autofill.MAX_TRIES

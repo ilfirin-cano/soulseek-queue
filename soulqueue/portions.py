@@ -26,9 +26,25 @@ def begin(portion_id):
     with connect() as db:
         db.execute("DELETE FROM wave_portion_items WHERE portion_id=?", (portion_id,))
         db.execute("INSERT OR REPLACE INTO wave_portions(id,created) VALUES(?,?)", (portion_id, time.time()))
-        old = "(SELECT id FROM wave_portions ORDER BY created DESC,rowid DESC LIMIT -1 OFFSET ?)"
+        # Волна по запросу пополняется и спустя много порций «Моей волны», поэтому текущая не удаляется.
+        old = """(SELECT id FROM wave_portions WHERE id<>(SELECT value FROM settings WHERE key='wave_request_run')
+            ORDER BY created DESC,rowid DESC LIMIT -1 OFFSET ?)"""
         db.execute(f"DELETE FROM wave_portion_items WHERE portion_id IN {old}", (KEEP,))
         db.execute(f"DELETE FROM wave_portions WHERE id IN {old}", (KEEP,))
+
+
+def reopen(portion_id):
+    """Продолжить порцию: автопополнение дописывает волну по запросу в ту же порцию, за которой уже следит плеер."""
+    with connect() as db:
+        db.execute("INSERT OR IGNORE INTO wave_portions(id,created) VALUES(?,?)", (portion_id, time.time()))
+        db.execute("UPDATE wave_portions SET finished=NULL,error=NULL WHERE id=?", (portion_id,))
+
+
+def hide(portion_id, paths):
+    """Больше не показывать в порции треки, ушедшие из плейлиста."""
+    with connect() as db:
+        db.executemany("UPDATE wave_portion_items SET gone=1 WHERE portion_id=? AND path=?",
+                       [(portion_id, path) for path in paths])
 
 
 def add(portion_id, items):
@@ -102,10 +118,12 @@ def payload(portion_id):
             FROM wave_portion_items p LEFT JOIN tracks t ON t.id=p.track_id WHERE p.portion_id=? ORDER BY p.id""", (portion_id,))]
     if not portion:
         return None
-    missing = [row for row in rows if row["path"] and not row["navidrome_id"] and library_file(row["path"])]
+    missing = [row for row in rows if row["path"] and not row["navidrome_id"] and not row["gone"] and library_file(row["path"])]
     found = _find_in_navidrome(missing) if missing else {}
     now, items = time.time(), []
     for position, row in enumerate(rows, start=1):
+        if row["gone"]:
+            continue
         row["navidrome_id"] = found.get(row["id"], row["navidrome_id"])
         status, reason = _state(row, now)
         items.append({"position": position, "artist": row["artist"], "title": row["title"], "source": row["source"], "state": status,

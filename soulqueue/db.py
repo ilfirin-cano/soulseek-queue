@@ -151,6 +151,9 @@ def _init_wave_portions(db):
         id INTEGER PRIMARY KEY AUTOINCREMENT, portion_id TEXT NOT NULL,
         artist TEXT NOT NULL, title TEXT NOT NULL, source TEXT NOT NULL,
         track_id TEXT, path TEXT, file_at REAL, navidrome_id TEXT)""")
+    # gone — трек прослушан или пролистан и ушёл из плейлиста волны.
+    if "gone" not in {row["name"] for row in db.execute("PRAGMA table_info(wave_portion_items)")}:
+        db.execute("ALTER TABLE wave_portion_items ADD COLUMN gone INTEGER NOT NULL DEFAULT 0")
     db.execute("CREATE INDEX IF NOT EXISTS wave_portion_items_portion ON wave_portion_items(portion_id)")
     db.execute("CREATE INDEX IF NOT EXISTS wave_portion_items_track ON wave_portion_items(track_id)")
     db.execute("""CREATE TRIGGER IF NOT EXISTS wave_portion_file AFTER UPDATE OF local_path ON tracks

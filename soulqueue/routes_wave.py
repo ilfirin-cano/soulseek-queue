@@ -76,7 +76,7 @@ def recommendations():
                                 body.get("source_shares"), job, about=about)
         playlist_id, name = wave.playlist_of(about)
         # С этими полями выбранное отправляется в POST /api/playlists.
-        return jsonify(**result, playlist={"playlist_id": playlist_id, "name": name, "mode": "wave", "run": job})
+        return jsonify(**result, playlist={"playlist_id": playlist_id, "name": name, "mode": "wave", "run": job, "about": about})
     except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
     except Exception:

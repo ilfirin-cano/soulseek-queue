@@ -102,6 +102,7 @@ def portion(portion_id):
     if result is None:
         note("missing", f"GET /api/v1/wave/{portion_id[:8]} → порция не найдена")
         return jsonify(error="Порция не найдена."), 404
+    result["growing"] = autofill.growing(portion_id)
     waiting = sum(item["state"] in portions.PENDING for item in result["items"])
     note(portion_id, f"GET /api/v1/wave/{portion_id[:8]} → {'подбирается, ' if result['picking'] else ''}треков {len(result['items'])}, "
                      f"готово {result['ready']}, ещё в работе {waiting}")

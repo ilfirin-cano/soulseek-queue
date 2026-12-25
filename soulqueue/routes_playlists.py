@@ -6,7 +6,7 @@ import uuid
 
 from flask import Blueprint, jsonify, send_file
 
-from . import playlists
+from . import playlists, wave
 from .config import RECENT_PLAYLIST_ID, REQUEST_PLAYLIST_ID
 from .db import connect
 from .downloads import retry_track, schedule_download
@@ -54,7 +54,7 @@ def create():
         if playlist_id != RECENT_PLAYLIST_ID:
             name = playlists.unique_playlist_name(name, playlist_id)
         if playlist_id == REQUEST_PLAYLIST_ID:
-            playlists.start_request(str(body.get("run") or "")[:64], time.time())
+            playlists.start_request(str(body.get("run") or "")[:64], time.time(), wave.checked_about(body.get("about")))
         items = playlists.store_recommendation_playlist(items, playlist_id, name, mode)
         result = {"playlist_id": playlist_id, "name": name, "category": mode, "items": items}
         if body.get("queue"):

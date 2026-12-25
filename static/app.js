@@ -603,11 +603,12 @@ $('#wave-mix-even').onclick = () => {
   saveMix();
 };
 $('#wave-source').onchange = $('#wave-limit').oninput = showMix;
-function showAutofill({enabled, ready, pending, wanted, problem}) {
+function showAutofill({enabled, ready, pending, wanted, problem, request}) {
   $('#wave-autofill').checked = enabled;
   $('#wave-autofill-state').textContent = !enabled ? 'Выключено: новые треки появляются только после ручного подбора или заказа плеера.'
-    : problem ? `Сейчас не работает: ${problem}.`
-      : `Новых треков готово: ${ready}, в работе: ${pending}. Когда их меньше ${wanted}, заказывается ещё 15. Через 2 часа после прослушивания старые уходят из плейлиста, файлы остаются.`;
+    : [problem ? `«Моя волна» сейчас не пополняется: ${problem}.` : `«Моя волна»: новых треков готово ${ready}, в работе ${pending}.`,
+      request && `Волна по ${request.about}: готово ${request.ready}, в работе ${request.pending}.`,
+      `Когда новых меньше ${wanted}, заказывается ещё 15. Через 2 часа после прослушивания старые уходят из плейлиста, файлы остаются.`].filter(Boolean).join(' ');
 }
 $('#wave-autofill').onchange = event => {
   const field = event.currentTarget;
