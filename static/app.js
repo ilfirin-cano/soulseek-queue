@@ -526,7 +526,7 @@ $('#playlist-detail').onclick = event => {
 };
 
 /* Волна */
-let wave = [], wavePlaylist = {}, waveArtistsSaved = null, waveSeeds = 30;
+let wave = [], wavePlaylist = {}, waveRunPlaylist = null, waveArtistsSaved = null, waveSeeds = 30;
 function showWaveShare() {
   const share = Math.max(0, Math.min(100, Number($('#wave-history-share').value) || 0));
   const songs = share && Math.max(1, Math.round(waveSeeds * share / 100)), artists = waveSeeds - songs;
@@ -623,7 +623,6 @@ $('#wave-autofill').onchange = event => {
 async function loadWaveConfig() {
   const config = await api('/api/wave/config');
   buildMix(config.sources, config.source_shares);
-  wavePlaylist = {playlist_id: config.playlist_id, name: config.playlist_name, mode: 'wave'};
   const field = $('#wave-artists'), saved = config.artists.join('\n');
   /* Несохранённые правки не затираем. */
   if (waveArtistsSaved === null || field.value === waveArtistsSaved) field.value = saved;
@@ -790,7 +789,26 @@ $('#wave-log-clear').onclick = async () => {
     toast(error.message, true);
   }
 };
-const waveOptions = () => ({limit: $('#wave-limit').value, level: $('#wave-level').value, source: $('#wave-source').value,
+const waveKindNotes = {
+  track: 'Половина списка — самое похожее на этот трек, остальное — похожее на лучшие находки.',
+  artist: 'Каждая четвёртая песня — самого исполнителя, остальные — похожие.',
+  starred: 'Отправные точки — любимые песни, альбомы и исполнители из Navidrome.',
+};
+$('#wave-kind').onchange = () => {
+  const kind = $('#wave-kind').value;
+  for (const [name, shown] of [['artist', kind === 'track' || kind === 'artist'], ['title', kind === 'track']]) {
+    $(`#wave-${name}-field`).hidden = !shown;
+    $(`#wave-${name}`).required = shown;
+  }
+  $('#wave-kind-note').hidden = !kind;
+  $('#wave-kind-note').textContent = kind ? `${waveKindNotes[kind]} Попадает в плейлист «Волна по запросу» и заменяет прежнюю такую волну; файлы остаются.` : '';
+};
+$('#wave-kind').onchange();
+function waveAbout() {
+  const kind = $('#wave-kind').value;
+  return kind ? {about: {kind, artist: $('#wave-artist').value, title: $('#wave-title').value}} : {};
+}
+const waveOptions = () => ({...waveAbout(), limit: $('#wave-limit').value, level: $('#wave-level').value, source: $('#wave-source').value,
   ...($('#wave-source').value === 'all' && mix.shares ? {source_shares: mix.shares} : {})});
 /* Подбор с немедленным поиском идёт на сервере; страница только показывает его, в том числе после перезагрузки. */
 async function followRun(job) {
@@ -803,6 +821,7 @@ async function followRun(job) {
       silent = run.stage ? 0 : silent + 1;
       if (silent > 20) return waveMessage('Не удалось узнать ход подбора. Отправленные треки видны в очереди.');
       if (run.stage) {
+        waveRunPlaylist = run.playlist_id;
         showWaveProgress(run);
         if (run.items.length !== shown) {
           shown = run.items.length;
@@ -825,6 +844,7 @@ async function followRun(job) {
   }
 }
 const startWave = download => async () => {
+  if (!$('#wave-form').reportValidity()) return;
   setWaveBusy(true);
   try {
     const {job, started} = await api('/api/wave/start', {method: 'POST', body: {...waveOptions(), download}});
@@ -840,7 +860,7 @@ $('#wave-start-find').onclick = startWave(false);
 $('#wave-start-download').onclick = startWave(true);
 $('#wave-run-open').onclick = event => act(event.currentTarget, async () => {
   openTab('playlists');
-  await openPlaylist(wavePlaylist.playlist_id);
+  await openPlaylist(waveRunPlaylist);
 });
 async function followWave(job, running) {
   while (running()) {
@@ -869,6 +889,7 @@ $('#wave-form').onsubmit = event => {
     }
     showWaveReport(result, job);
     wave = result.items;
+    wavePlaylist = result.playlist;
     if (!wave.length) return waveMessage('Источники не дали новых треков. Попробуйте другой источник или добавьте исполнителей.');
     $('#wave-results').innerHTML = wave.map((item, index) => waveRow(item, `<input type="checkbox" data-index="${index}" checked>`)).join('');
     waveSelectionChanged();

@@ -165,14 +165,14 @@ def yandex_artist(track):
     return "" if not artists or artists[0].get("various") else artists[0].get("name") or ""
 
 
-def yandex_popular(artist):
+def yandex_popular(artist, count=20):
     """Песни исполнителя в порядке, который отдаёт Яндекс."""
     say("ищу исполнителя")
     found = (yandex_get("/search", text=artist, type="artist", page=0, nocorrect="false").get("artists") or {}).get("results") or []
     match = same_name(found, artist)
     if not match:
         return []
-    tracks = yandex_get(f"/artists/{match[0]['id']}/tracks", **{"page": 0, "page-size": 20}).get("tracks") or []
+    tracks = yandex_get(f"/artists/{match[0]['id']}/tracks", **{"page": 0, "page-size": count}).get("tracks") or []
     return [track for track in tracks if wanted(artist, track.get("title"), track.get("version"))]
 
 
@@ -217,8 +217,8 @@ def deezer_get(path, **params):
     return cached(("deezer", path, tuple(sorted(params.items()))), load) or []
 
 
-def deezer_top(artist_id):
-    return [track for track in deezer_get(f"/artist/{artist_id}/top", limit=15)
+def deezer_top(artist_id, count=15):
+    return [track for track in deezer_get(f"/artist/{artist_id}/top", limit=count)
             if wanted(track["artist"]["name"], track["title"])]
 
 
@@ -354,6 +354,17 @@ def youtube_similar(artist, title, pick):
 
 
 NAMES = {"yandex": "Яндекс.Музыка", "deezer": "Deezer", "listenbrainz": "ListenBrainz", "youtube": "YouTube Music"}
+
+
+def own_songs(source, artist, count=50):
+    """Песни самого исполнителя, популярные первыми. Умеют только Яндекс и Deezer."""
+    if source == "yandex":
+        found = [(track, f"https://music.yandex.ru/track/{track['id']}") for track in yandex_popular(artist, count)]
+    else:
+        match = deezer_artist(artist)
+        found = [(track, track.get("link") or "") for track in deezer_top(match["id"], count)] if match else []
+    return [{"artist": artist, "title": clean_title(track["title"]), "popularity": -place, "url": url}
+            for place, (track, url) in enumerate(found)]
 
 
 def similar(source, artist, title, pick):

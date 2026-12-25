@@ -119,12 +119,14 @@ def _init_wave_log(db):
     db.execute("""CREATE TABLE IF NOT EXISTS wave_log (
         id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, status TEXT, track TEXT, text TEXT NOT NULL)""")
     now = "(julianday('now')-2440587.5)*86400"
-    wave = f"playlist_id='{config.WAVE_PLAYLIST_ID}'"
-    db.execute(f"""CREATE TRIGGER IF NOT EXISTS wave_log_added AFTER INSERT ON tracks WHEN NEW.{wave} BEGIN
+    wave = f"playlist_id IN {sql_list(config.WAVE_PLAYLISTS)}"
+    for name in ("added", "changed", "deleted"):
+        db.execute(f"DROP TRIGGER IF EXISTS wave_log_{name}")  # В прежних версиях триггеры знали только «Мою волну».
+    db.execute(f"""CREATE TRIGGER wave_log_added AFTER INSERT ON tracks WHEN NEW.{wave} BEGIN
         INSERT INTO wave_log(at,status,track,text) VALUES({now},NEW.status,NEW.title,
             CASE WHEN NEW.download_enabled THEN 'Добавлено в очередь: найти и скачать' ELSE 'Добавлено в очередь: только найти' END);
         END""")
-    db.execute(f"""CREATE TRIGGER IF NOT EXISTS wave_log_changed AFTER UPDATE OF status,result,error,filename ON tracks
+    db.execute(f"""CREATE TRIGGER wave_log_changed AFTER UPDATE OF status,result,error,filename ON tracks
         WHEN NEW.{wave} AND (NEW.status IS NOT OLD.status OR NEW.result IS NOT OLD.result
             OR (NEW.error IS NOT OLD.error AND NEW.error IS NOT NULL)) BEGIN
         INSERT INTO wave_log(at,status,track,text) VALUES({now},NEW.status,NEW.title,
@@ -136,7 +138,7 @@ def _init_wave_log(db):
             || CASE WHEN NEW.race IS NOT NULL AND OLD.race IS NULL
                 THEN ' · одновременно у ' || json_extract(NEW.race,'$.username') || ': ' || json_extract(NEW.race,'$.filename') ELSE '' END);
         END""")
-    db.execute(f"""CREATE TRIGGER IF NOT EXISTS wave_log_deleted AFTER DELETE ON tracks WHEN OLD.{wave} BEGIN
+    db.execute(f"""CREATE TRIGGER wave_log_deleted AFTER DELETE ON tracks WHEN OLD.{wave} BEGIN
         INSERT INTO wave_log(at,status,track,text) VALUES({now},OLD.status,OLD.title,'Удалено из очереди');
         END""")
 

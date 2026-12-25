@@ -133,6 +133,12 @@ def last_played(count):
     return native_songs(_sort="playDate", _order="DESC", _start=0, _end=count)
 
 
+def song(song_id):
+    """(исполнитель, название) песни по её номеру."""
+    found = navidrome_call("getSong", wait_seconds=8, id=song_id).get("song") or {}
+    return found.get("artist") or "", found.get("title") or ""
+
+
 def _plain(path):
     return "/" + unicodedata.normalize("NFC", str(path or "").replace("\\", "/")).strip("/")
 

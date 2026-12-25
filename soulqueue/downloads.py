@@ -7,7 +7,8 @@ import time
 import requests
 
 from . import state
-from .config import WAVE_PLAYLIST_ID, DOWNLOADING, FINISHED, MAX_MOVE_ATTEMPTS, DOWNLOAD_DESTINATION_PATH, SLSKD_DOWNLOADS_PATH, sql_list
+from .config import (DOWNLOAD_DESTINATION_PATH, DOWNLOADING, FINISHED, MAX_MOVE_ATTEMPTS, SLSKD_DOWNLOADS_PATH,
+                     WAVE_PLAYLISTS, sql_list)
 from .db import connect, get_track, settings, update_track
 from .files import find_completed_file, move_completed_file
 from .matching import quick_file, spare_file
@@ -121,7 +122,7 @@ def start_progress(track):
 
 def needs_quick_start(track, cfg):
     """Первые треки «Моей волны»: музыка должна зазвучать как можно раньше."""
-    return cfg["fast_search"] and track["playlist_id"] == WAVE_PLAYLIST_ID and start_progress(track)[0] < READY_TRACKS
+    return cfg["fast_search"] and track["playlist_id"] in WAVE_PLAYLISTS and start_progress(track)[0] < READY_TRACKS
 
 
 def start_download(track_id):
@@ -147,8 +148,8 @@ def start_download(track_id):
 def release_held():
     """Начать придержанные скачивания, когда освободилось место или первые треки готовы."""
     with connect() as db:
-        held = db.execute("SELECT id FROM tracks WHERE status='found' AND download_enabled=1 AND playlist_id=? ORDER BY updated",
-                          (WAVE_PLAYLIST_ID,)).fetchall()
+        held = db.execute(f"""SELECT id FROM tracks WHERE status='found' AND download_enabled=1
+            AND playlist_id IN {sql_list(WAVE_PLAYLISTS)} ORDER BY updated""").fetchall()
     for row in held:
         start_download(row["id"])
 

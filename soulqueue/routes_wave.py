@@ -17,7 +17,7 @@ def get_config():
                    navidrome_off=all(navidrome.connection()) and not navidrome.enabled(),
                    history_share=wave.history_share(), seeds=wave.SEEDS,
                    source_shares=wave.source_shares(), sources=list(wave.NAMES.items()),
-                   playlist_id=wave.PLAYLIST_ID, playlist_name=wave.PLAYLIST_NAME, running=wave.current_run(),
+                   playlist_id=wave.PLAYLIST_ID, playlist_name=wave.PLAYLIST_NAME, running=wave.any_run(),
                    autofill=autofill.summary())
 
 
@@ -71,8 +71,12 @@ def recommendations():
     """Только подобрать список: поиск в Soulseek и скачивание запускаются отдельно."""
     body = json_body()
     try:
-        return jsonify(wave.recommend(body.get("limit", 25), str(body.get("level", "known")), str(body.get("source", "auto")),
-                                      body.get("source_shares"), str(body.get("job") or "")[:64]))
+        about, job = wave.checked_about(body.get("about")), str(body.get("job") or "")[:64]
+        result = wave.recommend(body.get("limit", 25), str(body.get("level", "known")), str(body.get("source", "auto")),
+                                body.get("source_shares"), job, about=about)
+        playlist_id, name = wave.playlist_of(about)
+        # С этими полями выбранное отправляется в POST /api/playlists.
+        return jsonify(**result, playlist={"playlist_id": playlist_id, "name": name, "mode": "wave", "run": job})
     except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
     except Exception:
@@ -86,10 +90,11 @@ def start():
     body = json_body()
     try:
         job, started = wave.start(body.get("limit", 25), str(body.get("level", "known")), str(body.get("source", "auto")),
-                                  bool(body.get("download", True)), str(body.get("job") or "")[:64], body.get("source_shares"))
+                                  bool(body.get("download", True)), str(body.get("job") or "")[:64], body.get("source_shares"), body.get("about"))
+        playlist_id, name = wave.playlist_of(body.get("about"))
     except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
-    return jsonify(job=job, started=started, playlist_id=wave.PLAYLIST_ID, playlist_name=wave.PLAYLIST_NAME), 202
+    return jsonify(job=job, started=started, playlist_id=playlist_id, playlist_name=name), 202
 
 
 @bp.get("/api/wave/progress/<job_id>")

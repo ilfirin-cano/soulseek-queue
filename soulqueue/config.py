@@ -37,6 +37,8 @@ DEFAULTS = {
     "wave_autofill": "true", "wave_last_heard": "0", "wave_autofill_tries": "0",
     # Лог «Волны» один; эти номера строк отмечают, откуда начинаются подробный лог и постоянный.
     "wave_log_from": "0", "wave_history_log_from": "0",
+    # Какой подбор сейчас в «Волне по запросу» и с какого времени: более ранние треки в плейлист уже не попадают.
+    "wave_request_run": "", "wave_request_from": "0",
     # Отправные точки «Волны», по одному исполнителю на строку; список меняется в интерфейсе.
     "wave_artists": "\n".join((
         "Ария", "Пилот", "Екатерина Яшникова", "Мастер", "Чёрный Обелиск", "Чайф", "Наутилус Помпилиус", "Мельница",
@@ -48,6 +50,9 @@ MAX_STALL_SECONDS = 86400
 SEARCH_LIMIT = int(os.environ.get("SEARCH_LIMIT", "34"))
 SEARCH_LIMIT_SECONDS = int(os.environ.get("SEARCH_LIMIT_SECONDS", "220"))
 WAVE_PLAYLIST_ID = "my_wave"
+# «Волна по запросу»: по треку, исполнителю или избранному. Каждая новая заменяет прежнюю.
+REQUEST_PLAYLIST_ID = "wave_request"
+WAVE_PLAYLISTS = (WAVE_PLAYLIST_ID, REQUEST_PLAYLIST_ID)
 # Ключ для /api/v1; если задан, заменяет созданный в интерфейсе.
 API_ACCESS_KEY = os.environ.get("API_ACCESS_KEY", "").strip()
 AUDIO_EXTS = {".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wav", ".aiff", ".wma"}

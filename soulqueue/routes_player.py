@@ -59,24 +59,36 @@ def check_key():
 def status():
     """Проверка ключа и связи; running — номер порции, которая подбирается сейчас."""
     note("status", "GET /api/v1/status · проверка связи", REPEAT_SECONDS)
-    return jsonify(ok=True, running=wave.current_run(), paused=state.pause_event.is_set(),
+    return jsonify(ok=True, running=wave.any_run(), paused=state.pause_event.is_set(),
                    slskd_error=state.slskd_error, navidrome=navidrome.configured())
+
+
+def asked_about(about):
+    """О чём волна. Вместо исполнителя и названия плеер может прислать номер песни Navidrome."""
+    if isinstance(about, dict) and about.get("navidrome_id") and about.get("kind") in ("track", "artist"):
+        try:
+            artist, title = navidrome.song(str(about["navidrome_id"])[:200])
+        except RuntimeError as exc:
+            raise ValueError(f"Песню не удалось найти. {exc}") from exc
+        about = {"kind": about["kind"], "artist": artist, "title": title}
+    return wave.checked_about(about)
 
 
 @bp.post("/wave")
 def start():
     """Заказать следующую порцию. Пока одна подбирается, вторая не начинается."""
     body, at = json_body(), time.time()
-    sent = ", ".join(f"{name}: {body[name]}" for name in ("limit", "level", "source", "source_shares") if name in body)[:300]
+    sent = ", ".join(f"{name}: {body[name]}" for name in ("limit", "level", "source", "source_shares", "about") if name in body)[:300]
     # Строка пишется после запуска: новый подбор начинает подробный лог заново.
     asked = f"POST /api/v1/wave · {sent or 'без параметров'}"
     try:
         wave.checked(body.get("limit", 15), str(body.get("level", "known")), str(body.get("source", "auto")), body.get("source_shares"))
-        if waiting := autofill.shared_portion():
+        about = asked_about(body.get("about"))
+        if not about and (waiting := autofill.shared_portion()):
             wave.log_event("api", f"{asked} → новый подбор не нужен, отдана порция автопополнения {waiting[:8]}", at)
             return jsonify(id=waiting, started=False), 202
         portion_id, started = wave.start(body.get("limit", 15), str(body.get("level", "known")), str(body.get("source", "auto")),
-                                         shares=body.get("source_shares"))
+                                         shares=body.get("source_shares"), about=about)
     except (TypeError, ValueError) as exc:
         wave.log_event("api", f"{asked} → отклонено: {exc}"[:600], at)
         return jsonify(error=str(exc)), 400

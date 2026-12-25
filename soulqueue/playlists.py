@@ -10,8 +10,8 @@ import uuid
 
 from . import navidrome, state
 from .config import (AUDIO_EXTS, DOWNLOAD_DESTINATION_PATH, NAVIDROME_MUSIC_PATH, NAVIDROME_PLAYLIST_PATH,
-                     RECENT_PLAYLIST_ID, RECENT_PLAYLIST_NAME)
-from .db import connect
+                     RECENT_PLAYLIST_ID, RECENT_PLAYLIST_NAME, REQUEST_PLAYLIST_ID, STATUS_GROUPS, sql_list)
+from .db import connect, save_settings, settings
 
 log = logging.getLogger("soulqueue")
 playlist_sync_lock = threading.Lock()
@@ -282,6 +282,22 @@ def hide_entries(ids):
     sync_navidrome_playlist()
 
 
+def start_request(run, at):
+    """Освободить «Волну по запросу» для подбора run, начатого в at. Повторный вызов для того же подбора ничего не меняет.
+
+    Прежние треки уходят из плейлиста, а те, что ещё не начали искаться, — и из очереди. Файлы остаются.
+    """
+    if run and settings()["wave_request_run"] == run:
+        return
+    entries = _playlist_entries(REQUEST_PLAYLIST_ID)
+    save_settings({"wave_request_run": run, "wave_request_from": at})
+    waiting = sql_list(status for status in STATUS_GROUPS["waiting"] if status != "claimed")
+    with state.lock, connect() as db:
+        db.execute(f"DELETE FROM tracks WHERE playlist_id=? AND created<? AND status IN {waiting}", (REQUEST_PLAYLIST_ID, at))
+    if entries:
+        hide_entries([entry["id"] for entry in entries])
+
+
 def append_navidrome_playlist_entry(track, local_path):
     if not track["recommendation_id"]:
         return False
@@ -305,6 +321,12 @@ def append_navidrome_playlist_entry(track, local_path):
             root = pathlib.Path(DOWNLOAD_DESTINATION_PATH or NAVIDROME_MUSIC_PATH or ".").resolve()
             candidate = (root / path).resolve()
             if not candidate.is_relative_to(root) or not candidate.is_file():
+                return False
+            if playlist_id == REQUEST_PLAYLIST_ID and track["created"] < float(settings()["wave_request_from"]):
+                # Докачался трек прежней волны: запоминаем его, но в новую не добавляем.
+                with connect() as db:
+                    db.execute("""INSERT OR IGNORE INTO playlist_entries(playlist_id,position,path,title,track_id,created,removed_at)
+                        VALUES(?,0,?,?,?,?,?)""", (playlist_id, normalized_path, track["title"], track["id"], time.time(), time.time()))
                 return False
             with connect() as db:
                 exists = db.execute("SELECT removed_at,track_id FROM playlist_entries WHERE playlist_id=? AND path=?", (playlist_id, normalized_path)).fetchone()

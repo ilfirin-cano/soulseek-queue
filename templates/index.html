@@ -17,7 +17,7 @@
         <span class="connection" id="connection-navidrome">Navidrome</span>
         <span class="connection" id="connection-search">Поиск</span>
       </div>
-      <span class="version-label">v0.0.22</span>
+      <span class="version-label">v0.0.23</span>
       <button class="icon-button" id="settings-open" aria-label="Настройки" aria-expanded="false" aria-controls="settings-panel" title="Настройки">⚙</button>
     </div>
   </header>
@@ -68,6 +68,17 @@
       <div><h2>Волна</h2><p>Новые треки, похожие на то, что вы слушаете</p></div>
     </div>
     <form class="card recommendation-controls" id="wave-form">
+      <div class="lastfm-query-grid">
+        <label>Волна<select id="wave-kind">
+          <option value="">Моя волна</option>
+          <option value="track">По треку</option>
+          <option value="artist">По исполнителю</option>
+          <option value="starred">Похожее на избранное</option>
+        </select></label>
+        <label id="wave-artist-field" hidden>Исполнитель<input id="wave-artist" maxlength="300" autocomplete="off"></label>
+        <label id="wave-title-field" hidden>Название трека<input id="wave-title" maxlength="300" autocomplete="off"></label>
+      </div>
+      <p class="form-note" id="wave-kind-note" hidden></p>
       <div class="lastfm-query-grid">
         <label>Что подбирать<select id="wave-level">
           <option value="known">Известное — быстрее находится</option>
@@ -126,7 +137,7 @@
         </div>
       </div>
       <div id="wave-results" class="card"></div>
-      <p class="form-note">«Только найти» ищет файлы в Soulseek, но ничего не скачивает. Найденное потом можно скачать одной кнопкой в плейлисте «Моя волна».</p>
+      <p class="form-note">«Только найти» ищет файлы в Soulseek, но ничего не скачивает. Найденное потом можно скачать одной кнопкой в плейлисте волны.</p>
     </div>
     <div id="wave-message" class="empty" role="status">«Подобрать треки» только покажет список. Две соседние кнопки сразу ищут первые подобранные треки, не дожидаясь остальных.</div>
     <div id="wave-progress" class="card wave-progress" hidden>
