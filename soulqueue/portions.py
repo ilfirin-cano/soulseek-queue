@@ -26,7 +26,7 @@ def begin(portion_id):
     with connect() as db:
         db.execute("DELETE FROM wave_portion_items WHERE portion_id=?", (portion_id,))
         db.execute("INSERT OR REPLACE INTO wave_portions(id,created) VALUES(?,?)", (portion_id, time.time()))
-        # Волна по запросу пополняется и спустя много порций «Моей волны», поэтому текущая не удаляется.
+        # Волну по запросу могут продолжить и спустя много порций «Моей волны», поэтому текущая не удаляется.
         old = """(SELECT id FROM wave_portions WHERE id<>(SELECT value FROM settings WHERE key='wave_request_run')
             ORDER BY created DESC,rowid DESC LIMIT -1 OFFSET ?)"""
         db.execute(f"DELETE FROM wave_portion_items WHERE portion_id IN {old}", (KEEP,))
@@ -34,7 +34,7 @@ def begin(portion_id):
 
 
 def reopen(portion_id):
-    """Продолжить порцию: автопополнение дописывает волну по запросу в ту же порцию, за которой уже следит плеер."""
+    """Продолжить порцию: продолжение волны по запросу дописывается в ту же порцию, за которой уже следит плеер."""
     with connect() as db:
         db.execute("INSERT OR IGNORE INTO wave_portions(id,created) VALUES(?,?)", (portion_id, time.time()))
         db.execute("UPDATE wave_portions SET finished=NULL,error=NULL WHERE id=?", (portion_id,))

@@ -254,7 +254,7 @@ def get_settings():
                 "navidrome_url", "navidrome_username", "navidrome_password", "navidrome_enabled", "wave_history_share",
                 "wave_forgotten_at", "wave_log_from", "wave_history_log_from", "api_access_key_hash",
                 "wave_autofill", "wave_last_heard", "wave_autofill_tries", "wave_request_run", "wave_request_from",
-                "wave_request_about", "wave_request_last_heard", "wave_request_tries"):
+                "wave_request_about", "wave_request_last_heard"):
         cfg.pop(key, None)
     return jsonify(cfg)
 

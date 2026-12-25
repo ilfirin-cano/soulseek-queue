@@ -98,7 +98,7 @@ def start():
 
 @bp.post("/wave/<portion_id>/more")
 def more(portion_id):
-    """Дописать в текущую волну по запросу ещё треков, не дожидаясь автопополнения."""
+    """Дописать в текущую волну по запросу ещё треков."""
     asked = f"POST /api/v1/wave/{portion_id[:8]}/more"
     try:
         started = autofill.extend(portion_id, asked_about(json_body().get("about")))
@@ -118,7 +118,6 @@ def portion(portion_id):
     if result is None:
         note("missing", f"GET /api/v1/wave/{portion_id[:8]} → порция не найдена")
         return jsonify(error="Порция не найдена."), 404
-    result["growing"] = autofill.growing(portion_id)
     waiting = sum(item["state"] in portions.PENDING for item in result["items"])
     note(portion_id, f"GET /api/v1/wave/{portion_id[:8]} → {'подбирается, ' if result['picking'] else ''}треков {len(result['items'])}, "
                      f"готово {result['ready']}, ещё в работе {waiting}")

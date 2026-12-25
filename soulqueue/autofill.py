@@ -1,7 +1,9 @@
-"""Автопополнение «Моей волны» и «Волны по запросу»: запас новых треков к следующему заходу и очистка от прослушанного.
+"""Запас новых треков в «Моей волне» и очистка обеих волн от прослушанного.
 
 Что прослушано, сервис узнаёт у Navidrome, поэтому плееру ничего сообщать не нужно. Заказы зависят только
 от запаса, а не от времени: пока музыку не слушают, запас не тратится и новых заказов нет.
+
+У «Волны по запросу» запаса нет: она ситуативная, и продолжение подбирается, только когда его просит плеер.
 """
 import datetime
 import logging
@@ -30,11 +32,11 @@ UNFINISHED = sql_list((*WAITING, *RUNNING_SEARCHES, *DOWNLOADING))
 RECENT = 20               # из стольких последних прослушанных выбираются отправные точки для волны по запросу
 
 
-class Refill:
-    """Автопополнение одного плейлиста: где хранятся его счётчики, какая порция заказана последней и когда."""
+class Watched:
+    """Плейлист, за прослушиванием которого следит сервис: где хранится время последнего, какая порция заказана последней и когда."""
 
-    def __init__(self, playlist_id, name, heard_key, tries_key):
-        self.playlist_id, self.name, self.heard_key, self.tries_key = playlist_id, name, heard_key, tries_key
+    def __init__(self, playlist_id, name, heard_key):
+        self.playlist_id, self.name, self.heard_key = playlist_id, name, heard_key
         self.reset()
 
     def reset(self, run=None):
@@ -44,8 +46,8 @@ class Refill:
         wave.log_event("auto", f"{self.name}: {text}")
 
 
-MINE = Refill(WAVE_PLAYLIST_ID, wave.PLAYLIST_NAME, "wave_last_heard", "wave_autofill_tries")
-REQUEST = Refill(REQUEST_PLAYLIST_ID, wave.REQUEST_NAME, "wave_request_last_heard", "wave_request_tries")
+MINE = Watched(WAVE_PLAYLIST_ID, wave.PLAYLIST_NAME, "wave_last_heard")
+REQUEST = Watched(REQUEST_PLAYLIST_ID, wave.REQUEST_NAME, "wave_request_last_heard")
 # Чтение прослушиваний общее для обоих плейлистов.
 current = {"error": None, "caught_up": False}
 
@@ -72,19 +74,21 @@ def read_plays():
     return [(song.get("path"), at) for song in songs if (at := played_at(song))]
 
 
-def mark_heard(refill, plays):
-    """Отметить прослушанные треки плейлиста. Новое прослушивание снова разрешает заказы."""
+def mark_heard(watched, plays):
+    """Отметить прослушанные треки плейлиста. Новое прослушивание снова разрешает автопополнение."""
     last = 0
     with connect() as db:
-        rows = db.execute("SELECT id,path,heard_at,fresh_from FROM playlist_entries WHERE playlist_id=?", (refill.playlist_id,)).fetchall()
+        rows = db.execute("SELECT id,path,heard_at,fresh_from FROM playlist_entries WHERE playlist_id=?", (watched.playlist_id,)).fetchall()
         for row in rows:
             at = max((at for path, at in plays if at > row["fresh_from"] and navidrome.same_path(path, row["path"])), default=0)
             last = max(last, at)
             if at and not row["heard_at"]:
                 db.execute("UPDATE playlist_entries SET heard_at=? WHERE id=?", (at, row["id"]))
-    if last > float(settings()[refill.heard_key]):
-        save_settings({refill.heard_key: last, refill.tries_key: 0})
-        refill.gave_up = False
+    if last > float(settings()[watched.heard_key]):
+        save_settings({watched.heard_key: last})
+        if watched is MINE:
+            save_settings({"wave_autofill_tries": 0})
+            watched.gave_up = False
 
 
 def skipped(entries):
@@ -104,21 +108,21 @@ def skipped(entries):
     return [entry for entry in entries if not entry["heard_at"] and positions[0] < entry["position"] < positions[-1]]
 
 
-def stock(refill):
+def stock(watched):
     """(записи плейлиста, пропущенные, сколько новых готово, сколько свежих в работе, сколько всего в работе)."""
-    entries = playlists._playlist_entries(refill.playlist_id)
+    entries = playlists._playlist_entries(watched.playlist_id)
     passed = skipped(entries)
     ready = sum(not entry["heard_at"] for entry in entries) - len(passed)
     with connect() as db:
         row = db.execute(f"""SELECT COUNT(*) AS every,COALESCE(SUM(created>?),0) AS fresh FROM tracks
             WHERE playlist_id=? AND download_enabled=1 AND status IN {UNFINISHED}""",
-                         (time.time() - FRESH_SECONDS, refill.playlist_id)).fetchone()
+                         (time.time() - FRESH_SECONDS, watched.playlist_id)).fetchone()
     return entries, passed, ready, row["fresh"], row["every"]
 
 
-def tidy(refill, entries, passed):
+def tidy(watched, entries, passed):
     """После перерыва убрать из плейлиста прослушанное и пропущенное. Файлы и записи о них остаются."""
-    if time.time() - float(settings()[refill.heard_key]) < QUIET_SECONDS:
+    if time.time() - float(settings()[watched.heard_key]) < QUIET_SECONDS:
         return False
     skipped_ids = {entry["id"] for entry in passed}
     old = [entry for entry in entries if entry["heard_at"] or entry["id"] in skipped_ids]
@@ -128,60 +132,55 @@ def tidy(refill, entries, passed):
     if not old:
         return False
     playlists.hide_entries([entry["id"] for entry in old])
-    if refill is REQUEST:
-        portions.hide(refill.run, [entry["path"] for entry in old])
+    if watched is REQUEST:
+        portions.hide(watched.run, [entry["path"] for entry in old])
     missed = sum(entry["id"] in skipped_ids for entry in old)
-    refill.note(f"убрано из плейлиста: прослушанных {len(old) - missed}, пропущенных {missed}. Файлы остались на диске")
+    watched.note(f"убрано из плейлиста: прослушанных {len(old) - missed}, пропущенных {missed}. Файлы остались на диске")
     return True
 
 
-def order(refill, ready, fresh, every):
-    """Заказать порцию, если запас мал. Паузу, поставленную пользователем, автопополнение не снимает."""
-    if ready + fresh >= STOCK or every >= MAX_BACKLOG or state.pause_event.is_set() or wave.current_run(refill.playlist_id):
+def order(ready, fresh, every):
+    """Заказать порцию «Моей волны», если запас мал. Паузу, поставленную пользователем, автопополнение не снимает."""
+    if ready + fresh >= STOCK or every >= MAX_BACKLOG or state.pause_event.is_set() or wave.current_run(MINE.playlist_id):
         return
-    if time.time() - refill.at < ORDER_PAUSE:
+    if time.time() - MINE.at < ORDER_PAUSE:
         return
-    tries = int(settings()[refill.tries_key])
+    tries = int(settings()["wave_autofill_tries"])
     if tries >= MAX_TRIES:
-        if not refill.gave_up:
-            refill.gave_up = True
-            refill.note(f"новых треков мало ({ready}), но {MAX_TRIES} заказа подряд не помогли. "
+        if not MINE.gave_up:
+            MINE.gave_up = True
+            MINE.note(f"новых треков мало ({ready}), но {MAX_TRIES} заказа подряд не помогли. "
                         "Следующий будет, когда вы что-нибудь послушаете")
         return
-    if refill is REQUEST:
-        run, about = playlists.request_wave()
-        if run != refill.run:
-            return  # За время проверки пользователь начал другую волну.
-        # Дописывается в ту же порцию, поэтому плеер продолжает следить за прежним номером.
-        portion, started = wave.start(PORTION, "known", "all", job_id=run, about=about, recent=playlists.request_heard(RECENT))
-    else:
-        portion, started = wave.start(PORTION, "known", "all")
+    portion, started = wave.start(PORTION, "known", "all")
     if not started:
         return
-    refill.id, refill.at = portion, time.time()
-    save_settings({refill.tries_key: tries + 1})
-    refill.note(f"новых треков готово {ready}, в работе {fresh}, нужно {STOCK}. Заказано ещё {PORTION}: известное, все источники")
+    MINE.id, MINE.at = portion, time.time()
+    save_settings({"wave_autofill_tries": tries + 1})
+    MINE.note(f"новых треков готово {ready}, в работе {fresh}, нужно {STOCK}. Заказано ещё {PORTION}: известное, все источники")
 
 
-def exists(refill):
+def exists(watched):
     """Первый подбор всегда запускает пользователь; удалённый плейлист сам не возвращается."""
     with connect() as db:
-        return bool(db.execute("SELECT 1 FROM recommendation_playlists WHERE id=?", (refill.playlist_id,)).fetchone())
+        return bool(db.execute("SELECT 1 FROM recommendation_playlists WHERE id=?", (watched.playlist_id,)).fetchone())
 
 
-def refillable():
-    """Плейлисты, которые есть чем пополнять. О чём волна, начатая до появления её автопополнения, неизвестно."""
-    found = [MINE] if exists(MINE) else []
-    run, about = playlists.request_wave()
-    if about and exists(REQUEST):
-        if REQUEST.run != run:
-            REQUEST.reset(run)
-        found.append(REQUEST)
-    return found
+def current_request():
+    """Есть ли «Волна по запросу», за прослушиванием которой нужно следить."""
+    run = playlists.request_wave()[0]
+    if REQUEST.run != run:
+        REQUEST.reset(run)
+    return bool(run) and exists(REQUEST)
 
 
 def check():
-    if not enabled() or not navidrome.configured() or not (refills := refillable()):
+    if not navidrome.configured():
+        return
+    lists = [MINE] if enabled() and exists(MINE) else []
+    if current_request():
+        lists.append(REQUEST)
+    if not lists:
         return
     try:
         plays = read_plays()
@@ -194,15 +193,16 @@ def check():
     if current["error"]:
         current["error"] = None
         wave.log_event("auto", "Связь с Navidrome восстановлена, продолжаю")
-    for refill in refills:
-        mark_heard(refill, plays)
-        entries, passed, ready, fresh, every = stock(refill)
-        tidy(refill, entries, passed)
-        order(refill, ready, fresh, every)
+    for watched in lists:
+        mark_heard(watched, plays)
+        entries, passed, ready, fresh, every = stock(watched)
+        tidy(watched, entries, passed)
+        if watched is MINE:
+            order(ready, fresh, every)
 
 
 def extend(portion_id, about=None):
-    """Продолжить волну по запросу по просьбе плеера: у него она кончается, даже если непрослушанного ещё много.
+    """Продолжить волну по запросу по просьбе плеера: в его очереди она кончается.
 
     Вернуть, начат ли подбор; None — это уже не текущая волна. about нужен, только если сервис не помнит, о чём она.
     """
@@ -213,23 +213,21 @@ def extend(portion_id, about=None):
         raise ValueError("Неизвестно, о чём эта волна: передайте about.")
     if not known:
         playlists.remember_request(about)
-    if REQUEST.run != run:
-        REQUEST.reset(run)
+    current_request()
     _, _, _, _, every = stock(REQUEST)
     recently = time.time() - max(REQUEST.at, float(settings()["wave_request_from"])) < SHARED_SECONDS
     if every >= MAX_BACKLOG or every > STRAGGLERS and recently and not state.pause_event.is_set():
         return False
+    if navidrome.configured():
+        try:
+            # Половина продолжения подбирается от прослушанного, поэтому последние минуты тоже важны.
+            mark_heard(REQUEST, read_plays())
+        except RuntimeError as exc:
+            log.warning("Could not read plays: %s", exc)
     _, started = wave.start(PORTION, "known", "all", job_id=run, about=known or about, recent=playlists.request_heard(RECENT))
     if started:
         REQUEST.id, REQUEST.at = run, time.time()
     return started
-
-
-def growing(portion_id):
-    """Будет ли сервис ещё дописывать треки в эту порцию: так пополняется только текущая волна по запросу."""
-    run, about = playlists.request_wave()
-    return bool(about and run == portion_id and enabled() and navidrome.configured() and not current["error"]
-                and not state.pause_event.is_set() and int(settings()[REQUEST.tries_key]) < MAX_TRIES and exists(REQUEST))
 
 
 def shared_portion():
@@ -245,20 +243,15 @@ def shared_portion():
 
 
 def summary():
-    """Для интерфейса: включено ли, сколько новых треков готово и что мешает. request — то же о волне по запросу."""
-    result = {"enabled": enabled(), "wanted": STOCK, "ready": 0, "pending": 0, "problem": None, "request": None}
+    """Для интерфейса: включено ли, сколько новых треков готово и что мешает."""
+    result = {"enabled": enabled(), "wanted": STOCK, "ready": 0, "pending": 0, "problem": None}
     if not navidrome.configured():
         result["problem"] = "Navidrome не подключён"
-        return result
-    refills = refillable()
-    if MINE in refills:
+    elif exists(MINE):
         _, _, result["ready"], result["pending"], _ = stock(MINE)
         result["problem"] = current["error"] or ("поиск остановлен" if state.pause_event.is_set() else None)
     else:
         result["problem"] = "плейлиста «Моя волна» ещё нет, запустите первый подбор"
-    if REQUEST in refills:
-        _, _, ready, pending, _ = stock(REQUEST)
-        result["request"] = {"about": wave.about_text(playlists.request_wave()[1]), "ready": ready, "pending": pending}
     return result
 
 

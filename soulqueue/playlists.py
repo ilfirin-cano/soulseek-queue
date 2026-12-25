@@ -291,9 +291,9 @@ def start_request(run, at, about=None):
     if run and settings()["wave_request_run"] == run:
         return
     entries = _playlist_entries(REQUEST_PLAYLIST_ID)
-    # Прослушанное до начала волны к ней не относится, поэтому отсчёт для автопополнения идёт с at.
+    # Прослушанное до начала волны к ней не относится, поэтому отсчёт идёт с at.
     save_settings({"wave_request_run": run or uuid.uuid4().hex, "wave_request_from": at,
-                   "wave_request_last_heard": at, "wave_request_tries": 0})
+                   "wave_request_last_heard": at})
     remember_request(about)
     waiting = sql_list(status for status in STATUS_GROUPS["waiting"] if status != "claimed")
     with state.lock, connect() as db:
@@ -307,7 +307,7 @@ def remember_request(about):
 
 
 def request_wave():
-    """(номер, о чём) текущей «Волны по запросу»; о чём — None, если волны нет или она начата до появления автопополнения."""
+    """(номер, о чём) текущей «Волны по запросу»; о чём — None, если волны нет или она начата до версии 0.0.24."""
     saved = settings()
     try:
         about = json.loads(saved["wave_request_about"] or "null")
