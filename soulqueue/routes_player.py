@@ -96,6 +96,22 @@ def start():
     return jsonify(id=portion_id, started=started), 202
 
 
+@bp.post("/wave/<portion_id>/more")
+def more(portion_id):
+    """Дописать в текущую волну по запросу ещё треков, не дожидаясь автопополнения."""
+    asked = f"POST /api/v1/wave/{portion_id[:8]}/more"
+    try:
+        started = autofill.extend(portion_id, asked_about(json_body().get("about")))
+    except ValueError as exc:
+        wave.log_event("api", f"{asked} → отклонено: {exc}"[:600])
+        return jsonify(error=str(exc)), 400
+    if started is None:
+        wave.log_event("api", f"{asked} → отклонено: волну уже заменила другая")
+        return jsonify(error="Это уже не текущая волна по запросу."), 409
+    wave.log_event("api", f"{asked} → {'начат подбор продолжения' if started else 'прежние треки ещё в работе, новый подбор не нужен'}")
+    return jsonify(id=portion_id, started=started), 202
+
+
 @bp.get("/wave/<portion_id>")
 def portion(portion_id):
     result = portions.payload(portion_id)

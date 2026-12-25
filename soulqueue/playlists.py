@@ -293,13 +293,17 @@ def start_request(run, at, about=None):
     entries = _playlist_entries(REQUEST_PLAYLIST_ID)
     # Прослушанное до начала волны к ней не относится, поэтому отсчёт для автопополнения идёт с at.
     save_settings({"wave_request_run": run or uuid.uuid4().hex, "wave_request_from": at,
-                   "wave_request_about": json.dumps(about, ensure_ascii=False) if about else "",
                    "wave_request_last_heard": at, "wave_request_tries": 0})
+    remember_request(about)
     waiting = sql_list(status for status in STATUS_GROUPS["waiting"] if status != "claimed")
     with state.lock, connect() as db:
         db.execute(f"DELETE FROM tracks WHERE playlist_id=? AND created<? AND status IN {waiting}", (REQUEST_PLAYLIST_ID, at))
     if entries:
         hide_entries([entry["id"] for entry in entries])
+
+
+def remember_request(about):
+    save_settings({"wave_request_about": json.dumps(about, ensure_ascii=False) if about else ""})
 
 
 def request_wave():

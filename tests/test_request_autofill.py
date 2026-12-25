@@ -190,3 +190,24 @@ def test_artist_refill_keeps_own_songs_in_its_half(client, world, source):
     names = [item["artist"] for item in sent]
     assert len(names) == 16 and sum(name.startswith("Кино") for name in names) == 8 and names.count("Кино") == 2
     assert {name.split(">")[0] for name in names[8:]} <= {"Алиса", "ДДТ", "Кино"}
+
+
+def test_player_near_the_end_gets_more_despite_the_stock(client, world, base):
+    headers = {"X-API-Key": client.post("/api/access-key").json["key"]}
+    run = order(client, limit=15)
+
+    def more(portion=run, **body):
+        return client.post(f"/api/v1/wave/{portion}/more", headers=headers, json=body)
+    assert more().json == {"id": run, "started": False}  # Первые треки ещё в работе.
+    assert len(download_all(base)) == 15
+    client.put("/api/wave/config", json={"autofill": False})
+    assert more().json == {"id": run, "started": True}
+    settle()
+    assert len(download_all(base)) == 15 and len(portions.payload(run)["items"]) == 30
+    # Волна начата прежней версией: о чём она, говорит плеер.
+    playlists.remember_request(None)
+    assert more().status_code == 400
+    assert more(about=TRACK).json["started"] and playlists.request_wave() == (run, TRACK)
+    settle()
+    other = order(client, {"kind": "artist", "artist": "Алиса"})
+    assert more().status_code == 409 and settings()["wave_request_run"] == other

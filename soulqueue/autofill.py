@@ -201,6 +201,30 @@ def check():
         order(refill, ready, fresh, every)
 
 
+def extend(portion_id, about=None):
+    """Продолжить волну по запросу по просьбе плеера: у него она кончается, даже если непрослушанного ещё много.
+
+    Вернуть, начат ли подбор; None — это уже не текущая волна. about нужен, только если сервис не помнит, о чём она.
+    """
+    run, known = playlists.request_wave()
+    if run != portion_id or wave.current_run(REQUEST_PLAYLIST_ID) not in (None, portion_id):
+        return None
+    if not known and not about:
+        raise ValueError("Неизвестно, о чём эта волна: передайте about.")
+    if not known:
+        playlists.remember_request(about)
+    if REQUEST.run != run:
+        REQUEST.reset(run)
+    _, _, _, _, every = stock(REQUEST)
+    recently = time.time() - max(REQUEST.at, float(settings()["wave_request_from"])) < SHARED_SECONDS
+    if every >= MAX_BACKLOG or every > STRAGGLERS and recently and not state.pause_event.is_set():
+        return False
+    _, started = wave.start(PORTION, "known", "all", job_id=run, about=known or about, recent=playlists.request_heard(RECENT))
+    if started:
+        REQUEST.id, REQUEST.at = run, time.time()
+    return started
+
+
 def growing(portion_id):
     """Будет ли сервис ещё дописывать треки в эту порцию: так пополняется только текущая волна по запросу."""
     run, about = playlists.request_wave()
