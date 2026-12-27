@@ -16,6 +16,7 @@ log = logging.getLogger("soulqueue")
 KEEP = 200                # столько последних порций хранится
 INDEX_SECONDS = 600       # дольше этого плеер не ждёт, пока Navidrome увидит готовый файл
 LOOKUP_SECONDS, LOOKUP_PAUSE = 3, 15   # как часто спрашивать Navidrome о новых файлах: обычно и после ошибки
+REQUEST_SECONDS = 2 * 86400  # столько помнятся номера заказов
 PENDING = ("waiting", "searching", "downloading", "indexing")
 STATES = {status: group for group, statuses in STATUS_GROUPS.items() for status in statuses}
 
@@ -64,6 +65,38 @@ def add(portion_id, items):
 def finish(portion_id, error=None):
     with connect() as db:
         db.execute("UPDATE wave_portions SET finished=?,error=? WHERE id=?", (time.time(), error, portion_id))
+
+
+def unreachable(portion_id):
+    """Подбор закончился ничем, потому что источники не ответили."""
+    with connect() as db:
+        return bool(db.execute("""SELECT 1 FROM wave_portions p WHERE id=? AND error IS NOT NULL
+            AND NOT EXISTS(SELECT 1 FROM wave_portion_items i WHERE i.portion_id=p.id)""", (portion_id,)).fetchone())
+
+
+order_lock = threading.Lock()
+
+
+def once(request_id, place):
+    """Выполнить заказ place() один раз: повтор с тем же номером получает прежний ответ (номер порции, новый ли подбор).
+
+    Номер присылает плеер: при плохой связи ответ мог потеряться, хотя заказ уже принят.
+    """
+    if not request_id:
+        return place()
+    with order_lock:
+        with connect() as db:
+            known = db.execute("SELECT portion_id FROM wave_requests WHERE id=?", (request_id,)).fetchone()
+        if known:
+            return known["portion_id"], True
+        portion_id, started = place()
+        # Запоминается только начатый подбор: ответ «пока не нужно» позже может оказаться другим.
+        if started:
+            with connect() as db:
+                db.execute("INSERT INTO wave_requests(id,portion_id,at) VALUES(?,?,?)",
+                           (request_id, portion_id, time.time()))
+                db.execute("DELETE FROM wave_requests WHERE at<?", (time.time() - REQUEST_SECONDS,))
+        return portion_id, started
 
 
 def _state(row, now):

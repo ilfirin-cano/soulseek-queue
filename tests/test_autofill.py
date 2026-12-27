@@ -1,4 +1,5 @@
 import datetime
+import threading
 import time
 
 import pytest
@@ -13,7 +14,7 @@ HOUR = 3600
 def clean(client):
     wave.running.clear()
     routes_player.logged.clear()
-    autofill.current.update(error=None, caught_up=False)
+    autofill.current.update(error=None, caught_up=False, failures=0, waiting=None)
     autofill.MINE.reset()
     autofill.REQUEST.reset()
 
@@ -86,24 +87,92 @@ def test_downloads_under_way_count_until_they_get_old(plays, orders, fill, add_t
         conn.execute("UPDATE tracks SET created=?", (time.time() - HOUR,))
     autofill.check()
     assert len(orders) == 1
-    autofill.MINE.at = 0
+    save_settings({"wave_autofill_at": 0})
     for n in range(30):
         add_track(f"x{n}", playlist_id="my_wave", status="retry_wait")
     autofill.check()
     assert len(orders) == 1  # Незаконченного слишком много.
 
 
-def test_orders_stop_without_listening_and_survive_restart(plays, orders, fill):
+def restart(ago=0):
+    """Перезапуск сервера, после прошлого заказа прошло ago секунд."""
+    save_settings({"wave_autofill_at": time.time() - ago})
+    autofill.MINE.reset()
+    autofill.current.update(failures=0, waiting=None)
+    db.init_db()
+
+
+def test_orders_slow_down_without_listening_and_survive_restart(client, plays, orders, fill):
     fill(3)
     for _ in range(5):
-        autofill.MINE.at = 0
-        db.init_db()
+        restart(301)
         autofill.check()
     assert len(orders) == autofill.MAX_TRIES
-    assert sum("не помогли" in row["text"] for row in wave.history_log()[0]) == 1
-    plays["0.mp3"] = time.time()
+    assert client.get("/api/wave/config").json["autofill"]["next_order"] > time.time()
+    restart(1801)  # Насовсем заказы не прекращаются, даже если ничего не слушать.
+    autofill.check()
     autofill.check()
     assert len(orders) == autofill.MAX_TRIES + 1
+    assert sum("не помогли" in row["text"] for row in wave.history_log()[0]) == 2 + 1
+    save_settings({"wave_autofill_at": time.time() - 301})
+    plays["0.mp3"] = time.time()
+    autofill.check()
+    assert len(orders) == autofill.MAX_TRIES + 2
+
+
+def test_orders_lost_to_connection_do_not_count(client, slskd, plays, fill, monkeypatch):
+    fill(3)
+    client.put("/api/wave/config", json={"artists": ["Ария"], "history_share": 0})
+
+    def similar(*args):
+        raise wave.SourceError("нет соединения")
+    monkeypatch.setattr(wave.wave_sources, "similar", similar)
+    for turn in range(5):
+        save_settings({"wave_autofill_at": time.time() - 3600})
+        wave.down.clear()
+        autofill.check()
+        for _ in range(300):
+            if not wave.current_run():
+                break
+            threading.Event().wait(.01)
+        assert settings()["wave_autofill_portion"]
+    autofill.check()
+    assert settings()["wave_autofill_tries"] == "0" and autofill.current["failures"] == 5
+    assert client.get("/api/wave/config").json["autofill"]["unreachable"]
+
+
+def test_nothing_is_ordered_without_slskd(client, plays, orders, fill):
+    fill(3)
+    state.slskd_error = "slskd недоступен"
+    autofill.check()
+    assert not orders and client.get("/api/wave/config").json["autofill"]["problem"] == "slskd недоступен"
+    state.slskd_error = None
+    autofill.check()
+    assert len(orders) == 1
+
+
+def test_stuck_run_does_not_block_the_next_one(client):
+    wave.running["my_wave"] = {"key": "зависший", "about": None, "refill": False, "at": time.monotonic() - wave.RUN_SECONDS - 1}
+    assert wave.current_run() is None and not wave.running
+
+
+def test_repeated_order_is_recognized(client, orders):
+    headers = {"X-API-Key": client.post("/api/access-key").json["key"]}
+    send = lambda name: client.post("/api/v1/wave", headers=headers, json={"request": name}).json  # noqa: E731
+    assert send("а") == send("а") == {"id": "порция1", "started": True}
+    assert send("б")["id"] == "порция2" and len(orders) == 2
+
+
+def test_searches_wait_for_slskd(client, slskd, add_track):
+    from soulqueue import searches
+    add_track("t", status="claimed")
+    slskd.offline = True
+    searches.process_track("t")
+    assert get_track("t")["status"] == "queued" and get_track("t")["pass"] == 1
+    slskd.offline = False
+    state.queue_event.clear()
+    searches.api_request("GET", "/application")
+    assert state.queue_event.is_set() and not state.slskd_error
 
 
 def test_pause_switch_and_navidrome_failure_stop_orders(client, plays, orders, fill, monkeypatch, base):
@@ -202,7 +271,7 @@ def test_player_gets_autofill_portion_and_requests_are_logged(client, plays, ord
     assert client.post("/api/v1/wave", headers=headers, json={"limit": 5}).json == {"id": "порция2", "started": True}
     assert client.post("/api/v1/wave", headers=headers, json={"level": "x"}).status_code == 400
     rows = [row["text"] for row in reversed(wave.history_log()[0]) if row["status"] == "api"]
-    assert rows == ["POST /api/v1/wave · limit: 15, source: all → новый подбор не нужен, отдана порция автопополнения порция1",
+    assert rows == ["POST /api/v1/wave · limit: 15, source: all → новый подбор не нужен, порция порция1",
                     "GET /api/v1/wave/порция1 → треков 8, готово 0, ещё в работе 8", "Обращение к /api/v1 отклонено: неверный ключ",
                     "POST /api/v1/wave · limit: 5 → начат подбор, порция порция2",
                     "POST /api/v1/wave · level: x → отклонено: Неизвестная настройка известности."]

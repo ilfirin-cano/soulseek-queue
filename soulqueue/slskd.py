@@ -49,7 +49,9 @@ def api_request(method, path, **kwargs):
             except (requests.ConnectionError, requests.Timeout):
                 state.slskd_error, state.slskd_checked = "slskd недоступен", True
                 raise
-            state.slskd_error = "slskd отклонил API-ключ" if response.status_code in (401, 403) else None
+            before, state.slskd_error = state.slskd_error, "slskd отклонил API-ключ" if response.status_code in (401, 403) else None
+            if before and not state.slskd_error:
+                state.queue_event.set()  # Связь вернулась: отложенные поиски можно продолжать.
             state.slskd_checked = True
             if response.status_code == 429 and attempt < 8:
                 retry_after = response.headers.get("Retry-After")

@@ -35,6 +35,7 @@ HISTORY_SONGS = 500   # столько самых частых и столько
 ENOUGH = 8          # столько вариантов на одну отправную точку достаточно, чтобы не спрашивать запасные источники
 PER_ARTIST = 2
 DEADLINE = 40
+RUN_SECONDS = 300     # подбор, который идёт дольше, считается зависшим и не мешает следующему
 RESERVE_WAIT = 8      # ради скорости медленный запасной источник пропускается
 MAX_FAILURES = 4      # столько сбоев подряд отключают источник на DOWN_SECONDS
 SHOWN_DAYS = 30
@@ -406,6 +407,10 @@ class Job:
 
     def sources(self):
         return [dict(row) for row in self.rows.values() if row["asked"] or row["error"]]
+
+    def offers_found(self):
+        with self.lock:
+            return any(found for _, _, found in self.offers)
 
     def snapshot(self):
         with self.lock:
@@ -940,8 +945,23 @@ running, running_lock, store_lock = {}, threading.Lock(), threading.Lock()
 
 def current_run(playlist_id=PLAYLIST_ID):
     """Номер подбора с поиском, который идёт сейчас, или None."""
+    drop_stuck(playlist_id)
     with running_lock:
         return running.get(playlist_id, {}).get("key")
+
+
+def drop_stuck(playlist_id):
+    """Забыть зависший подбор. Опомнившись, он увидит, что его заменили, и ничего не добавит."""
+    with running_lock:
+        stuck = running.get(playlist_id)
+        if not stuck or time.monotonic() - stuck.get("at", time.monotonic()) < RUN_SECONDS:
+            return
+        del running[playlist_id]
+    log_event("auto", f"Подбор шёл дольше {RUN_SECONDS // 60} минут и остановлен")
+    try:
+        portions.finish(stuck["key"], "Подбор завис и остановлен")
+    except sqlite3.Error as exc:
+        log.warning("Could not close stuck portion: %s", exc)
 
 
 def any_run():
@@ -960,11 +980,12 @@ def start(limit=25, level="known", source="auto", download=True, job_id=None, sh
     options, about = checked(limit, level, source, shares), checked_about(about)
     playlist_id = playlist_of(about)[0]
     key = job_id or uuid.uuid4().hex
+    drop_stuck(playlist_id)
     with running_lock:
         before = running.get(playlist_id)
         if before and (recent is not None or before["about"] == about and not before["refill"]):
             return before["key"], False
-        running[playlist_id] = {"key": key, "about": about, "refill": recent is not None}
+        running[playlist_id] = {"key": key, "about": about, "refill": recent is not None, "at": time.monotonic()}
     try:
         with state.lock:
             epoch = state.stop_epoch
@@ -1014,7 +1035,8 @@ def run(key, job, options, download, epoch, about=None, recent=None):
 
     try:
         result = recommend(*options, job=job, send=send, about=about, recent=recent)
-        result.pop("items")
+        if not result.pop("items") and (reasons := {row["error"] for row in job.sources() if row["error"]}) and not job.offers_found():
+            job.error = "Источники не ответили: " + "; ".join(sorted(reasons))
         job.result = result
     except ValueError as exc:
         job.error = str(exc)

@@ -73,6 +73,8 @@ def client(slskd, monkeypatch):
         monkeypatch.setattr(state, pool, Immediate())
     monkeypatch.setattr("soulqueue.slskd.time.sleep", lambda seconds: None)
     state.slskd_error = state.search_resume_at = None
+    state.slskd_checked = True
+    state.pause_event.clear()
     slskd_client.search_budget.times.clear()
     downloads.missing_since.clear()
     return create_app(start_workers=False).test_client()

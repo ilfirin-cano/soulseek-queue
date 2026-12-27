@@ -106,6 +106,10 @@ def process_track(track_id):
         except Exception as exc:
             if _stopped_since(epoch):
                 back_to_queue()
+            elif state.slskd_error:
+                # Виновата связь, а не трек: попытка не тратится, поиск повторится, когда slskd ответит.
+                update_track(track_id, status=WAITING_STATUS[search_pass], **timing(),
+                             result=f"{state.slskd_error} · поиск продолжится, когда связь вернётся")
             elif search_pass == 1:
                 update_track(track_id, status="retry_wait", **{"pass": 2}, **timing(),
                              result=f"Ошибка первого поиска · будет повтор после первичного прохода: {str(exc)[:280]}")
@@ -199,7 +203,8 @@ def scheduler():
             state.scheduler_last_cycle_at = time.time()
         state.queue_event.clear()
         try:
-            while not state.pause_event.is_set():
+            # Без slskd поиски не начинаются; о возвращении связи сообщит api_request.
+            while not state.pause_event.is_set() and not state.slskd_error:
                 track_ids = claim_tracks()
                 if not track_ids:
                     break

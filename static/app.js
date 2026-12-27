@@ -603,10 +603,13 @@ $('#wave-mix-even').onclick = () => {
   saveMix();
 };
 $('#wave-source').onchange = $('#wave-limit').oninput = showMix;
-function showAutofill({enabled, ready, pending, wanted, problem}) {
+function showAutofill({enabled, ready, pending, wanted, problem, next_order: next, tries, unreachable}) {
+  const at = next && new Date(next * 1000).toLocaleString('ru', {day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit'});
   $('#wave-autofill').checked = enabled;
   $('#wave-autofill-state').textContent = !enabled ? 'Выключено: новые треки появляются только после ручного подбора или заказа плеера.'
-    : problem ? `Сейчас не работает: ${problem}.`
+    : problem ? `Сейчас не работает: ${problem}. Продолжится само, когда причина исчезнет.`
+      : at && unreachable ? `Источники не ответили, следующая попытка: ${at}. Новых треков готово: ${ready}, в работе: ${pending}.`
+      : at && tries >= 3 ? `Новых треков мало (${ready}), но заказы подряд не помогли: ${tries}. Следующий: ${at} или раньше, если вы послушаете что-нибудь из волны.`
       : `Новых треков готово: ${ready}, в работе: ${pending}. Когда их меньше ${wanted}, заказывается ещё 15. Через 2 часа после прослушивания старые уходят из плейлиста, файлы остаются.`;
 }
 $('#wave-autofill').onchange = event => {

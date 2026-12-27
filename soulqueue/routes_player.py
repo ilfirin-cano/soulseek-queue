@@ -74,6 +74,12 @@ def asked_about(about):
     return wave.checked_about(about)
 
 
+def request_id(body):
+    """Номер заказа, который придумал плеер. С ним повтор того же заказа ничего не начинает заново."""
+    value = body.get("request")
+    return str(value)[:100] if value else None
+
+
 @bp.post("/wave")
 def start():
     """Заказать следующую порцию. Пока одна подбирается, вторая не начинается."""
@@ -84,15 +90,17 @@ def start():
     try:
         wave.checked(body.get("limit", 15), str(body.get("level", "known")), str(body.get("source", "auto")), body.get("source_shares"))
         about = asked_about(body.get("about"))
-        if not about and (waiting := autofill.shared_portion()):
-            wave.log_event("api", f"{asked} → новый подбор не нужен, отдана порция автопополнения {waiting[:8]}", at)
-            return jsonify(id=waiting, started=False), 202
-        portion_id, started = wave.start(body.get("limit", 15), str(body.get("level", "known")), str(body.get("source", "auto")),
-                                         shares=body.get("source_shares"), about=about)
+
+        def place():
+            if not about and (waiting := autofill.shared_portion()):
+                return waiting, False
+            return wave.start(body.get("limit", 15), str(body.get("level", "known")), str(body.get("source", "auto")),
+                              shares=body.get("source_shares"), about=about)
+        portion_id, started = portions.once(request_id(body), place)
     except (TypeError, ValueError) as exc:
         wave.log_event("api", f"{asked} → отклонено: {exc}"[:600], at)
         return jsonify(error=str(exc)), 400
-    wave.log_event("api", f"{asked} → {'начат подбор' if started else 'подбор уже идёт'}, порция {portion_id[:8]}", at)
+    wave.log_event("api", f"{asked} → {'начат подбор' if started else 'новый подбор не нужен'}, порция {portion_id[:8]}", at)
     return jsonify(id=portion_id, started=started), 202
 
 
@@ -101,7 +109,13 @@ def more(portion_id):
     """Дописать в текущую волну по запросу ещё треков."""
     asked = f"POST /api/v1/wave/{portion_id[:8]}/more"
     try:
-        started = autofill.extend(portion_id, asked_about(json_body().get("about")))
+        body = json_body()
+        about = asked_about(body.get("about"))
+
+        def place():
+            begun = autofill.extend(portion_id, about)
+            return (None, None) if begun is None else (portion_id, begun)
+        started = portions.once(request_id(body), place)[1]
     except ValueError as exc:
         wave.log_event("api", f"{asked} → отклонено: {exc}"[:600])
         return jsonify(error=str(exc)), 400
