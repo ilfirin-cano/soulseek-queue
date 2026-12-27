@@ -713,7 +713,7 @@ def test_variants_of_immediate_run(client, answers):
     assert outcomes == ["chosen"] * 2 + ["artist"] * 2 and state["result"]["variants"] == 4
 
 
-def test_full_log_follows_wave_tracks_to_the_end(client, answers, add_track, slskd):
+def test_full_log_follows_tracks_to_the_end(client, answers, add_track, slskd):
     from soulqueue.db import update_track
     client.put("/api/wave/config", json={"artists": ["Ария"]})
     answers["yandex"] = [song("Louna", "Мама")]
@@ -728,8 +728,10 @@ def test_full_log_follows_wave_tracks_to_the_end(client, answers, add_track, sls
     client.delete(f"/api/tracks/{track}")
     entries = client.get("/api/wave/log").json["entries"]
     assert any("Louna — Мама" in row["text"] for row in entries if not row["status"])
-    assert {row["track"] for row in entries if row["status"]} == {"Louna - Мама"}
-    assert [(row["status"], row["text"]) for row in entries if row["status"]] == [
+    # Треки не из волны пишутся в тот же лог.
+    assert [(row["status"], row["text"]) for row in entries if row["track"] == "Чужой - Трек"] == [
+        ("queued", "Добавлено в очередь: найти и скачать"), ("searching", "Запрос")]
+    assert [(row["status"], row["text"]) for row in entries if row["track"] == "Louna - Мама"] == [
         ("queued", "Добавлено в очередь: найти и скачать"), ("found", "Ответили · файл у peer: a\\b.mp3"), ("downloading", "InProgress"),
         ("download_error", "Сбой · ошибка: нет связи"), ("download_error", "Удалено из очереди")]
     ask(client, source="yandex")

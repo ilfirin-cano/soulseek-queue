@@ -207,12 +207,12 @@ def downloads():
 @bp.post("/downloads")
 def download():
     """Найти в Soulseek и скачать один трек. Повторный запрос о том же треке второй загрузки не начинает."""
-    body = json_body()
+    body, at = json_body(), time.time()
     try:
         item, started = singles.order(body.get("artist"), body.get("title"))
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
-    wave.log_event("api", f"POST /api/v1/downloads · {item['artist']} — {item['title']} → {'скачиваю' if started else 'уже есть'}"[:600])
+    wave.log_event("api", f"POST /api/v1/downloads · {item['artist']} — {item['title']} → {'скачиваю' if started else 'уже есть'}"[:600], at)
     return jsonify(item=item, started=started), 202
 
 

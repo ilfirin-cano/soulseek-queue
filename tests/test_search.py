@@ -129,3 +129,30 @@ def test_single_track_is_searched_before_waves(client, key, add_track):
     add_track("wave", playlist_id="wave_request", title="Волна - Песня", created=time.time())
     order(client, key)
     assert get_track(searches.claim_tracks()[0])["title"] == "Ария - Штиль"
+
+
+def test_log_shows_search_and_download_of_single_track(client, key, base, slskd):
+    from soulqueue import searches
+    slskd.responses = [{"username": "peer", "hasFreeUploadSlot": True, "uploadSpeed": 9_000_000, "queueLength": 0,
+                        "files": [{"filename": "Музыка\\Ария - Штиль.mp3", "size": 5, "bitRate": 320, "length": 300}]}]
+    order(client, key)
+    for track_id in searches.claim_tracks():
+        searches.process_track(track_id)
+    track = track_of("Ария - Штиль")
+    assert track["status"] == "download_queued"
+    (base / "downloads" / "Ария - Штиль.mp3").write_bytes(b"12345")
+    update_track(track["id"], status="downloaded", result="Completed, Succeeded")
+    move_completed_file(get_track(track["id"]))
+    rows = client.get("/api/wave/log").json["entries"]
+    assert rows[0]["status"] == "api" and "POST /api/v1/downloads" in rows[0]["text"]
+    assert {row["track"] for row in rows[1:]} == {"Ария - Штиль"}
+    statuses = list(dict.fromkeys(row["status"] for row in rows[1:]))
+    assert statuses == ["queued", "claimed", "searching", "found", "download_queuing", "download_queued", "downloaded"]
+    assert any("файл у peer" in row["text"] for row in rows) and rows[-1]["text"].endswith("перемещено в Загрузки/Ария - Штиль.mp3")
+
+
+def test_full_log_keeps_the_newest_lines(client, monkeypatch):
+    monkeypatch.setattr(wave, "FULL_LOG", 3)
+    for number in range(5):
+        wave.log_event("api", str(number))
+    assert [row["text"] for row in client.get("/api/wave/log").json["entries"]] == ["2", "3", "4"]

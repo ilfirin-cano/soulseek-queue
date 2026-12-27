@@ -733,7 +733,7 @@ $('#wave-variants').ontoggle = async () => {
     toast(error.message, true);
   }
 };
-/* Подробный лог — последний подбор, постоянный — все подборы, новые строки сверху. Оба хранятся на сервере и дополняются. */
+/* Подробный лог начинается с последнего подбора, постоянный хранит всё, новые строки сверху. В обоих поиск и скачивание любых треков. Оба хранятся на сервере и дополняются. */
 const waveLogDialog = $('#wave-log-dialog');
 let waveLogHtml = '', waveLogHistory = false, waveLogOlder = new Map(), waveLogMore = false;
 async function loadWaveLog() {
@@ -753,9 +753,9 @@ async function loadWaveLog() {
 function renderWaveLog(entries) {
   $('#wave-log-title').textContent = waveLogHistory ? 'Постоянный лог' : 'Подробный лог';
   $('#wave-log-note').textContent = waveLogHistory
-    ? entries.length ? 'Все подборы, новые строки сверху. Лог не стирается при новом подборе и обновлении приложения.' : 'Лог пуст: он пополнится при следующем подборе.'
-    : entries.length ? `Последний подбор, ${new Date(entries[0].at * 1000).toLocaleString('ru')}. Строк: ${entries.length}, обновляется само.`
-      : 'Лог пуст: он появится после следующего подбора.';
+    ? entries.length ? 'Все подборы, поиски и скачивания, новые строки сверху. Лог не стирается при новом подборе и обновлении приложения.' : 'Лог пуст: он пополнится при следующем подборе или скачивании.'
+    : entries.length ? `Последний подбор, поиск и скачивание с ${new Date(entries[0].at * 1000).toLocaleString('ru')}. Строк: ${entries.length}, обновляется само.`
+      : 'Лог пуст: он пополнится при следующем подборе или скачивании.';
   const time = at => waveLogHistory ? new Date(at * 1000).toLocaleString('ru') : new Date(at * 1000).toLocaleTimeString('ru');
   const html = entries.map(({at, status, track, text}) => `<li><time>${time(at)}</time>
     <span class="badge ${BADGES[status] || ''}">${esc(status ? LABELS[status] || status : 'Подбор')}</span>${track ? `<strong>${esc(track)}</strong> ` : ''}${esc(text.replace(/^ · /, ''))}</li>`).join('');
@@ -783,7 +783,7 @@ $('#wave-log-more').onclick = event => act(event.currentTarget, async () => {
 });
 $('#wave-log-clear').onclick = async () => {
   const history = waveLogHistory;
-  if (history && !await ask({title: 'Очистить постоянный лог?', text: 'Записи обо всех прошлых подборах будут удалены без возможности восстановления. Очередь, плейлисты и файлы останутся.', ok: 'Очистить', danger: true})) return;
+  if (history && !await ask({title: 'Очистить постоянный лог?', text: 'Записи обо всех прошлых подборах, поисках и скачиваниях будут удалены без возможности восстановления. Очередь, плейлисты и файлы останутся.', ok: 'Очистить', danger: true})) return;
   try {
     await api(history ? '/api/wave/log/history' : '/api/wave/log', {method: 'DELETE'});
     waveLogOlder = new Map();

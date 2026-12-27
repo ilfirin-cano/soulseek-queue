@@ -579,6 +579,7 @@ OUTCOMES = {
 }
 jobs, jobs_lock, latest = {}, threading.Lock(), None
 LOG_PAGE = 500          # столько строк постоянного лога отдаётся за раз
+FULL_LOG = 3000         # столько последних строк подробного: он перечитывается целиком, а очередь бывает длинной
 
 
 def start_job(key, about=None):
@@ -616,12 +617,12 @@ def log_event(status, text, at=None):
 
 
 def full_log():
-    """Подробный лог последнего подбора вместе с поиском и скачиванием его треков."""
+    """Подробный лог: последний подбор и всё, что с его начала искалось и скачивалось."""
     if latest:
         latest.flush()
     with connect() as db:
-        return [dict(row) for row in db.execute("SELECT id,at,status,track,text FROM wave_log WHERE id>? ORDER BY at,id",
-                                                (int(settings()["wave_log_from"]),))]
+        return [dict(row) for row in db.execute("""SELECT * FROM (SELECT id,at,status,track,text FROM wave_log
+            WHERE id>? ORDER BY id DESC LIMIT ?) ORDER BY at,id""", (int(settings()["wave_log_from"]), FULL_LOG))]
 
 
 def history_log(before=None, limit=LOG_PAGE):
