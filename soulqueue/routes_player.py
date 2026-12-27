@@ -28,6 +28,7 @@ def expected_digest():
 # Плеер опрашивает порцию каждые несколько секунд, поэтому в лог идут только изменившиеся ответы.
 logged, logged_lock = {}, threading.Lock()
 REPEAT_SECONDS = 600
+AHEAD = 2     # с таким запасом в очереди плеер дождётся полного подбора
 
 
 def note(key, text, repeat=None):
@@ -80,22 +81,30 @@ def request_id(body):
     return str(value)[:100] if value else None
 
 
+def quick_part(body):
+    """Сколько треков взять из первых ответов. Пока у плеера впереди есть музыка, подбор ждёт все ответы: так он точнее."""
+    try:
+        return 0 if int(body.get("ahead", 0)) >= AHEAD else wave.QUICK
+    except (TypeError, ValueError) as exc:
+        raise ValueError("ahead — число треков, оставшихся в очереди.") from exc
+
+
 @bp.post("/wave")
 def start():
     """Заказать следующую порцию. Пока одна подбирается, вторая не начинается."""
     body, at = json_body(), time.time()
-    sent = ", ".join(f"{name}: {body[name]}" for name in ("limit", "level", "source", "source_shares", "about") if name in body)[:300]
+    sent = ", ".join(f"{name}: {body[name]}" for name in ("limit", "level", "source", "source_shares", "about", "ahead") if name in body)[:300]
     # Строка пишется после запуска: новый подбор начинает подробный лог заново.
     asked = f"POST /api/v1/wave · {sent or 'без параметров'}"
     try:
         wave.checked(body.get("limit", 15), str(body.get("level", "known")), str(body.get("source", "auto")), body.get("source_shares"))
-        about = asked_about(body.get("about"))
+        about, quick = asked_about(body.get("about")), quick_part(body)
 
         def place():
             if not about and (waiting := autofill.shared_portion()):
                 return waiting, False
             return wave.start(body.get("limit", 15), str(body.get("level", "known")), str(body.get("source", "auto")),
-                              shares=body.get("source_shares"), about=about)
+                              shares=body.get("source_shares"), about=about, quick=quick)
         portion_id, started = portions.once(request_id(body), place)
     except (TypeError, ValueError) as exc:
         wave.log_event("api", f"{asked} → отклонено: {exc}"[:600], at)
@@ -110,10 +119,10 @@ def more(portion_id):
     asked = f"POST /api/v1/wave/{portion_id[:8]}/more"
     try:
         body = json_body()
-        about = asked_about(body.get("about"))
+        about, quick = asked_about(body.get("about")), quick_part(body)
 
         def place():
-            begun = autofill.extend(portion_id, about)
+            begun = autofill.extend(portion_id, about, quick)
             return (None, None) if begun is None else (portion_id, begun)
         started = portions.once(request_id(body), place)[1]
     except ValueError as exc:

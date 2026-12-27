@@ -192,7 +192,7 @@ def order(ready, fresh, every):
             MINE.note(f"новых треков мало ({ready}), но {tries} заказа подряд не помогли. "
                       f"Следующий — {time.strftime('%d.%m в %H:%M', time.localtime(at))} или раньше, если вы что-нибудь послушаете")
         return
-    portion, started = wave.start(PORTION, "known", "all")
+    portion, started = wave.start(PORTION, "known", "all", quick=0)
     if not started:
         return
     MINE.id, MINE.at = portion, time.time()
@@ -241,7 +241,7 @@ def check():
             order(ready, fresh, every)
 
 
-def extend(portion_id, about=None):
+def extend(portion_id, about=None, quick=wave.QUICK):
     """Продолжить волну по запросу по просьбе плеера: в его очереди она кончается.
 
     Вернуть, начат ли подбор; None — это уже не текущая волна. about нужен, только если сервис не помнит, о чём она.
@@ -264,7 +264,7 @@ def extend(portion_id, about=None):
             mark_heard(REQUEST, read_plays())
         except RuntimeError as exc:
             log.warning("Could not read plays: %s", exc)
-    _, started = wave.start(PORTION, "known", "all", job_id=run, about=known or about, recent=playlists.request_heard(RECENT))
+    _, started = wave.start(PORTION, "known", "all", job_id=run, about=known or about, recent=playlists.request_heard(RECENT), quick=quick)
     if started:
         REQUEST.id, REQUEST.at = run, time.time()
     return started

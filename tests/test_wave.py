@@ -34,7 +34,6 @@ def answers(monkeypatch):
             raise value
         return [dict(item) for item in value]
     monkeypatch.setattr(sources, "similar", similar)
-    monkeypatch.setattr(sources, "deezer_has", lambda artist, title: artist != "Мусор")
     table["calls"] = calls
     return table
 
@@ -71,7 +70,7 @@ def test_reserves_replace_refused_yandex(client, answers):
     answers["yandex"] = sources.SourceError("Яндекс недоступен", refused=True)
     answers["deezer"] = [song("Louna", "Мама"), song("Кипелов", "Я свободен")]
     answers["listenbrainz"] = [song("Кипелов", "Я свободен")]
-    answers["youtube"] = [song("Мусор", "Ролик", check=True), song("Эпидемия", "Дорога домой", check=True)]
+    answers["youtube"] = [song("Эпидемия", "Дорога домой")]
     result = ask(client).get_json()
     found = {item["artist"]: item["source"] for item in result["items"]}
     assert set(found) == {"Louna", "Кипелов", "Эпидемия"}
@@ -156,7 +155,7 @@ def test_history_is_replaced_and_deleted(client):
 
 
 def test_seeds_mix_history_and_artists():
-    history = [(f"Из истории {n}", "Песня", n, n) for n in range(50)]
+    history = [(f"Из истории {n}", "Песня", n + 3, n) for n in range(50)]
     seeds = wave.choose_seeds(history, [f"Из списка {n}" for n in range(20)])
     assert len(seeds) == wave.SEEDS and sum(title == "Песня" for _, title in seeds) == 18
     assert len({artist for artist, _ in seeds}) == wave.SEEDS == 30
@@ -164,6 +163,56 @@ def test_seeds_mix_history_and_artists():
     assert sum(title == "Песня" for _, title in wave.choose_seeds(history, ["Один"])) == 29
     assert sum(title == "Песня" for _, title in wave.choose_seeds(history[:3], [f"Из списка {n}" for n in range(40)])) == 3
     assert not any(title for _, title in wave.choose_seeds(history, ["Один"], 0))
+
+
+def test_rarely_played_songs_are_not_frequent():
+    names = [f"Из списка {n}" for n in range(40)]
+    rare = [(f"Из истории {n}", "Песня", 2, n) for n in range(50)]
+    # Места частых песен остаются пустыми, недавние и случайные из истории на месте.
+    seeds = wave.choose_seeds(rare, names)
+    assert sum(title == "Песня" for _, title in seeds) == 12 and len(seeds) == 24
+    # Из трёх частых заняты три места, и хотя бы одну из них не взяли другие части.
+    frequent = [(f"Частая {n}", "Песня", 3, 0) for n in range(3)]
+    assert 24 <= len(wave.choose_seeds(rare + frequent, names)) <= 27
+
+
+def test_first_tracks_come_early_and_rest_after_all_answers(client, monkeypatch):
+    client.put("/api/wave/config", json={"artists": [f"Точка {n}" for n in range(12)]})
+    release, asked = threading.Event(), []
+
+    def similar(source, artist, title, pick):
+        asked.append(artist)
+        if len(asked) > 6:
+            release.wait(10)
+        return [song(f"{source} {artist} {n}", "Песня") for n in range(5)]
+    monkeypatch.setattr(sources, "similar", similar)
+    job = client.post("/api/wave/start", json={"limit": 15, "source": "deezer"}).json["job"]
+    try:
+        assert len(queued(client, wave.QUICK)) == wave.QUICK
+        time.sleep(.1)
+        assert len(client.get("/api/tracks").json) == wave.QUICK
+    finally:
+        release.set()
+    items = finished(client, job)["items"]
+    # Остальные треки сначала берутся от точек, которых в списке ещё нет.
+    assert len(items) == 15 and len({item["source"] for item in items}) == 12
+
+
+def test_refill_waits_for_all_answers(client, monkeypatch):
+    client.put("/api/wave/config", json={"artists": [f"Точка {n}" for n in range(9)]})
+    release, calls = threading.Event(), []
+
+    def similar(source, artist, title, pick):
+        calls.append(artist)
+        if len(calls) > 4:
+            release.wait(10)
+        return [song(f"{artist} {n}", "Песня") for n in range(5)]
+    monkeypatch.setattr(sources, "similar", similar)
+    job, _ = wave.start(6, "known", "deezer", quick=0)
+    time.sleep(.2)
+    assert client.get("/api/tracks").json == []
+    release.set()
+    assert len(finished(client, job)["items"]) == 6
 
 
 def test_search_first_download_later(client, answers, slskd):
@@ -244,6 +293,31 @@ def test_youtube_titles():
     assert sources.youtube_track(audio) == ("Мастер", "Амстердам")
 
 
+@pytest.mark.parametrize("channel,title,expected", [
+    ("Мельница", "Мельница: Дорога сна", ("Мельница", "Дорога сна")),
+    ("Канал", "Ария - Беспечный ангел | Official Video 2012", ("Ария", "Беспечный ангел")),
+    ("My Chemical Romance", "Mama / OFFICIAL VIDEO / 2012", ("My Chemical Romance", "Mama")),
+    ("Канал", "Йорш – Анархия feat. Кто-то #панк", ("Йорш", "Анархия")),
+    ("Канал", "Manntra - Heathens (Official Lyric Video (HD))", ("Manntra", "Heathens")),
+    ("Queen", "Radio Ga Ga (Official Video)", ("Queen", "Radio Ga Ga")),
+    ("AC/DC", "AC/DC - T.N.T.", ("AC/DC", "T.N.T")),
+    ("Smash Mouth", "Video", ("Smash Mouth", "Video")),
+    ("Канал", "Лучшие песни ♥ сборник", ("", ""))])
+def test_clip_titles_are_cleaned(channel, title, expected):
+    clip = {"videoType": "MUSIC_VIDEO_TYPE_UGC", "artists": [{"name": channel}], "title": title}
+    assert sources.youtube_track(clip) == expected
+
+
+def test_popular_songs_of_artist_come_from_youtube(monkeypatch):
+    class Client:
+        def search(self, text, filter):
+            assert (text, filter) == ("Ария", "songs")
+            return [{"title": title, "artists": [{"name": name}]} for title, name in
+                    (("Штиль", "Ария"), ("Чужая", "Кипелов"), ("Осколок льда (Live)", "Ария"), ("Потерянный рай", "Ария"))]
+    monkeypatch.setattr(sources, "youtube", Client)
+    assert sources.youtube_popular("Ария") == ["Штиль", "Потерянный рай"]
+
+
 def test_navidrome_history(monkeypatch):
     monkeypatch.setattr(wave.navidrome, "configured", lambda: True)
     monkeypatch.setattr(wave.navidrome, "connection", lambda: ("http://music", "me", "secret"))
@@ -317,13 +391,8 @@ def test_slow_reserve_is_skipped(client, monkeypatch):
     assert len(result["items"]) == 10 and result["seconds"] < 3
 
 
-def test_rejected_clips_are_replaced(client, answers):
-    answers["youtube"] = [song("Мусор", f"Ролик {n}", check=True) for n in range(2)] + [song(f"Группа {n}", "Песня", check=True) for n in range(5)]
-    assert {item["artist"] for item in ask(client, limit=5, source="youtube").get_json()["items"]} == {f"Группа {n}" for n in range(5)}
-
-
 def test_history_share_is_adjustable(client, answers):
-    client.post("/api/wave/history", json={"text": "\n".join(f"Из истории {n} - Песня" for n in range(20))})
+    client.post("/api/wave/history", json={"text": "\n".join(f"Из истории {n} - Песня" for n in range(20) for _ in range(3))})
     answers["yandex"] = [song(f"Группа {n}", "Песня") for n in range(8)]
     client.put("/api/wave/config", json={"artists": [f"Из списка {n}" for n in range(30)]})
     for share, count in ((0, 0), (1, 1), (30, 9), (50, 15)):
@@ -558,13 +627,13 @@ def test_run_errors_are_reported(client, answers):
 def test_every_offered_variant_is_explained(client, answers, add_track):
     add_track(title="Louna - Мама")
     client.put("/api/wave/config", json={"artists": ["Ария", "Queen"]})
-    answers["youtube"] = [song("Louna", "Мама"), song("Мусор", "Ролик", check=True), *[song("Кипелов", f"Песня {n}") for n in range(3)],
+    answers["youtube"] = [song("Louna", "Мама"), *[song("Кипелов", f"Песня {n}") for n in range(3)],
                           *[song(f"Группа {n}", "Песня") for n in range(5)]]
     result = ask(client, limit=4, source="youtube", job="one").get_json()
     items = client.get("/api/wave/variants/one").get_json()["items"]
-    assert result["variants"] == len(items) == 10
+    assert result["variants"] == len(items) == 9
     found = {(item["artist"], item["title"]): item["outcome"] for item in items}
-    assert found["Louna", "Мама"] == "owned" and found["Мусор", "Ролик"] == "unverified"
+    assert found["Louna", "Мама"] == "owned"
     chosen = {(item["artist"], item["title"]) for item in result["items"]}
     assert {key for key, outcome in found.items() if outcome == "chosen"} == chosen
     assert all(set(item["seeds"]) == {"Ария", "Queen"} and item["sources"] == ["YouTube Music"] and item["reason"] for item in items)
@@ -653,7 +722,7 @@ def by_source(items):
 
 
 def four(answers):
-    answers.update(yandex=series("Я"), deezer=series("Д"), listenbrainz=series("Л"), youtube=series("Ю", check=True))
+    answers.update(yandex=series("Я"), deezer=series("Д"), listenbrainz=series("Л"), youtube=series("Ю"))
 
 
 def test_split_keeps_total():
@@ -700,15 +769,11 @@ def test_any_source_is_queued_without_waiting_for_others(client, monkeypatch):
     assert by_source(finished(client, job)["items"]) == {"Я": 2, "Д": 2, "Л": 2, "Ю": 2}
 
 
-def test_all_sources_repeat_shown_and_reject_clips(client, answers):
-    answers["youtube"] = [song("Мусор", "Ролик", check=True), song("Эпидемия", "Песня", check=True)]
+def test_all_sources_repeat_shown(client, answers):
+    answers["youtube"] = [song("Эпидемия", "Песня")]
     answers["deezer"] = series("Д", 3)
     for _ in range(2):  # Во второй раз свежего нет, повторяется показанное.
         assert {item["artist"] for item in ask(client, source="all").json["items"]} == {"Эпидемия", "Д 0", "Д 1", "Д 2"}
-    job = "job"
-    ask(client, source="all", job=job)
-    outcomes = {row["artist"]: row["outcome"] for row in client.get(f"/api/wave/variants/{job}").json["items"]}
-    assert outcomes["Мусор"] == "unverified" and outcomes["Эпидемия"] == "chosen"
 
 
 def test_all_sources_respect_artist_limit(client, answers):

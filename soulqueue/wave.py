@@ -34,6 +34,8 @@ RESERVE_SEEDS = {"deezer": 10, "listenbrainz": 10}
 HISTORY_SONGS = 500   # столько самых частых и столько же недавних песен читается из Navidrome
 ENOUGH = 8          # столько вариантов на одну отправную точку достаточно, чтобы не спрашивать запасные источники
 PER_ARTIST = 2
+FREQUENT_PLAYS = 3   # частой считается песня, прослушанная хотя бы столько раз
+QUICK = 5            # столько треков начатой волны берётся из первых ответов, остальные — после всех
 DEADLINE = 40
 RUN_SECONDS = 300     # подбор, который идёт дольше, считается зависшим и не мешает следующему
 RESERVE_WAIT = 8      # ради скорости медленный запасной источник пропускается
@@ -226,36 +228,42 @@ def history_share():
 
 
 def choose_seeds(history, names, share=60, count=SEEDS):
-    """Отправные точки: share процентов — частое, недавнее и случайное из истории, остальное — исполнители из списка.
+    """Отправные точки: share процентов — недавнее, случайное и частое из истории, остальное — исполнители из списка.
 
-    Если одной части не хватает, список дополняет другая. Порядок случайный: при немедленном поиске
-    список может набраться раньше, чем ответят обо всех точках, и доля не должна от этого меняться.
+    Если частых песен не хватает, их места остаются пустыми: песня, включённая раз-другой, о вкусе не говорит.
+    Если не хватает истории или исполнителей, список дополняет другая часть. Порядок случайный: первые треки
+    начатой волны берутся из первых ответов, и доля не должна от этого меняться.
     """
-    chosen, used = [], set()
+    chosen, used, empty = [], set(), 0
 
     def take(artist, title):
         if norm(artist) and norm(artist) not in used:
             used.add(norm(artist))
             chosen.append((artist, title))
 
-    pools = []
+    pools, frequent = [], []
 
-    def take_history(wanted):
-        while len(chosen) < wanted and any(pools):
+    def take_history(wanted, keep_empty):
+        nonlocal empty
+        while len(chosen) + empty < wanted and any(pools):
             for rows in pools:
-                if rows and len(chosen) < wanted:
+                before = len(chosen)
+                while rows and len(chosen) == before and before + empty < wanted:
                     take(*rows.pop()[:2])
+                if keep_empty and rows is frequent and len(chosen) == before and before + empty < wanted:
+                    empty += 1
 
     if history and share:
-        best = sorted(history, key=lambda row: -row[2])[:100]
+        best = sorted((row for row in history if row[2] >= FREQUENT_PLAYS), key=lambda row: -row[2])[:100]
         recent = sorted(history, key=lambda row: -row[3])[:100]
-        pools = [random.sample(rows, len(rows)) for rows in (best, recent, history[:5000])]
-        take_history(max(1, round(count * share / 100)))
+        pools = [random.sample(rows, len(rows)) for rows in (recent, history[:5000], best)]
+        frequent = pools[-1]
+        take_history(max(1, round(count * share / 100)), True)
     for name in random.sample(names, len(names)):
-        if len(chosen) >= count:
+        if len(chosen) + empty >= count:
             break
         take(name, "")
-    take_history(count)
+    take_history(count, False)
     random.shuffle(chosen)
     return chosen
 
@@ -358,7 +366,7 @@ class Job:
         # Строки подробного лога, ещё не записанные в базу.
         self.trace = []
         # Всё, что прислали источники, и сведения, по которым видно, почему трек не выбран.
-        self.offers, self.considered, self.rejected = [], set(), set()
+        self.offers, self.considered = [], set()
         self.excluded, self.shown, self.chosen = set(), {}, None
         # Для подбора с немедленным поиском: что уже передано в очередь и чем всё закончилось.
         self.items, self.done, self.error, self.result = [], False, None, None
@@ -499,8 +507,6 @@ class Job:
                 return "owned"
             if key not in self.considered:
                 return "late"
-            if key in self.rejected:
-                return "unverified"
             if key in self.shown:
                 return "shown"
             return "artist" if per_artist.get(key.split("\0")[0], 0) >= PER_ARTIST else "spare"
@@ -518,7 +524,6 @@ OUTCOMES = {
     "artist": f"Не вошли: уже выбрано {PER_ARTIST} трека этого исполнителя",
     "shown": f"Уже предлагались за последние {SHOWN_DAYS} дней",
     "owned": "Уже прослушаны, скачаны или стоят в очереди",
-    "unverified": "Не подтвердились в каталоге Deezer",
     "late": "Пришли, когда список был уже собран",
 }
 jobs, jobs_lock, latest = {}, threading.Lock(), None
@@ -626,7 +631,6 @@ def rank(results, level):
                 if source != "deezer" or voice not in entry.setdefault("voices", set()):
                     entry["scores"].append(score)
                     entry.setdefault("voices", set()).add(voice)
-                entry["check"] = entry.get("check", False) and item.get("check", False)
                 if seed not in entry["seeds"]:
                     entry["seeds"].append(seed)
                 if source not in entry["sources"]:
@@ -667,24 +671,27 @@ def forget():
 def select(merged, shown, limit, before=()):
     """Набрать список по кругу между отправными точками, не больше PER_ARTIST песен исполнителя.
 
-    before — уже выбранные треки: их исполнители тоже считаются.
+    before — уже выбранные треки: их исполнители тоже считаются, а их отправные точки уступают очередь новым.
     """
-    chosen, per_artist = [], {}
+    chosen, per_artist, used = [], {}, {}
     for item in before:
-        artist = norm(item["artist"])
+        artist, seed = norm(item["artist"]), item["seeds"][0]
         per_artist[artist] = per_artist.get(artist, 0) + 1
+        used[seed] = used.get(seed, 0) + 1
 
     def fill(candidates):
         lanes = {}
         for key, item in sorted(candidates, key=lambda pair: -pair[1]["score"]):
             lanes.setdefault(item["seeds"][0], []).append((key, item))
         while lanes and len(chosen) < limit:
-            for seed in list(lanes):
+            least = min(used.get(seed, 0) for seed in lanes)
+            for seed in [seed for seed in lanes if used.get(seed, 0) == least]:
                 while lanes[seed]:
                     key, item = lanes[seed].pop(0)
                     artist = norm(item["artist"])
                     if per_artist.get(artist, 0) < PER_ARTIST:
                         per_artist[artist] = per_artist.get(artist, 0) + 1
+                        used[seed] = used.get(seed, 0) + 1
                         chosen.append((key, item))
                         break
                 if not lanes[seed]:
@@ -698,25 +705,6 @@ def select(merged, shown, limit, before=()):
         if len(chosen) < limit:
             fill([(key, item)])
     return chosen
-
-
-def verified(merged, pool, job, most=80):
-    """Проверить по каталогу лучшие треки, известные только YouTube: там много случайных роликов."""
-    doubtful = sorted((pair for pair in merged.items() if pair[1].get("check")), key=lambda pair: -pair[1]["score"])[:most]
-    if not doubtful:
-        return merged
-
-    tasks = {pool.submit(wave_sources.deezer_has, item["artist"], item["title"]): key for key, item in doubtful}
-    done, _ = wait(tasks, timeout=RESERVE_WAIT)
-    answered = [task for task in done if not task.exception()]
-    if not answered:
-        return merged  # Каталог недоступен: лучше непроверенный список, чем пустой.
-    good = {tasks[task] for task in answered if task.result()}
-    bad = {key: item for key, item in merged.items() if item.get("check") and key not in good}
-    if bad:
-        job.rejected.update(bad)
-        job.detail("Не подтвердились в каталоге Deezer: " + "; ".join(label((item["artist"], item["title"])) for item in bad.values()))
-    return {key: item for key, item in merged.items() if key not in bad}
 
 
 def described(item):
@@ -734,11 +722,11 @@ def remember_shown(chosen):
                        [(key, now) for key, _ in chosen])
 
 
-def stream(tasks, keys, shown, level, limit, pool, send, job, before=()):
-    """Отдавать треки в send, как только ответили об очередной отправной точке, не дожидаясь остальных.
+def stream(tasks, keys, shown, level, limit, send, job, before=(), quick=0):
+    """Первые quick треков отдать в send из первых же ответов, остальные выбрать, когда ответят обо всех отправных точках.
 
-    От каждой точки сразу берётся равная доля списка, недобранное добавляется в конце из всех ответов.
-    before — уже выбранное раньше, входит в limit. Вернуть (выбранное, число вариантов, были ли опоздавшие). Если send вернул False, подбор прекращается.
+    before — уже выбранное раньше, входит в limit. Вернуть (выбранное, число вариантов, были ли опоздавшие).
+    Если send вернул False, подбор прекращается.
     """
     share, results, chosen, late = -(-(limit - len(before)) // len(tasks)), [], list(before), False
 
@@ -755,43 +743,21 @@ def stream(tasks, keys, shown, level, limit, pool, send, job, before=()):
             seed = tasks[task]
             results.append((seed, task.result()))
             job.consider(results[-1][1])
-            mine = [(key, item) for key, item in fresh().items() if seed in item["seeds"] and key not in shown]
-            # Проверять все варианты долго: хватит лучших с запасом.
-            best = dict(sorted(mine, key=lambda pair: -pair[1]["score"])[:share * 4])
-            count = min(share, limit - len(chosen))
-            if count and not give(select(verified(best, pool, job), {}, count, [item for _, item in chosen])):
-                return chosen, len(chosen) + len(fresh()), late
-            if len(chosen) >= limit:
-                break  # Список полон: остальных спрашивать незачем.
+            count = min(share, limit - len(chosen), len(before) + quick - len(chosen))
+            if count > 0:
+                mine = {key: item for key, item in fresh().items() if seed in item["seeds"] and key not in shown}
+                if not give(select(mine, {}, count, [item for _, item in chosen])):
+                    return chosen, len(chosen) + len(fresh()), late
     except LateAnswers:
         late = True
     left = fresh()
     total = len(chosen) + len(left)
     if len(chosen) < limit:
-        give(select(verified(left, pool, job), shown, limit - len(chosen), [item for _, item in chosen]))
+        give(select(left, shown, limit - len(chosen), [item for _, item in chosen]))
     return chosen, total, late
 
 
-def collect_mixed(seed, source, count, report, pool):
-    """Ответ одного источника для «Всех источников».
-
-    Лучшие ролики YouTube сверяются с каталогом сразу, в потоке источника: остальные источники этого не ждут.
-    """
-    found = report.ask(source, *seed)
-    doubtful = [item for item in found if item.get("check") and track_key(item["artist"], item["title"]) not in report.excluded][:count]
-    if not doubtful:
-        return found
-    good = verified({track_key(item["artist"], item["title"]): {**item, "score": -place} for place, item in enumerate(doubtful)}, pool, report)
-    result = []
-    for item in found:
-        if item not in doubtful:
-            result.append(item)
-        elif track_key(item["artist"], item["title"]) in good:
-            result.append({**item, "check": False})
-    return result
-
-
-def ask_all(seeds, shares, limit, job, pools, checks):
+def ask_all(seeds, shares, job, pools, limit):
     """Спросить сразу все источники с ненулевой долей. Вернуть {задача: (отправная точка, источник)}.
 
     У каждого источника свои потоки, поэтому медленный не задерживает остальных.
@@ -804,21 +770,21 @@ def ask_all(seeds, shares, limit, job, pools, checks):
             pools[source] = ThreadPoolExecutor(WORKERS)
         # Чем больше треков нужно от медленного источника, тем больше точек он получает.
         mine = seeds[:max(RESERVE_SEEDS[source], 2 * quota)] if source in RESERVE_SEEDS else seeds
-        count = 4 * max(1, -(-quota // len(mine)))
         for seed in mine:
-            tasks[pools[source].submit(collect_mixed, seed, source, count, job, checks)] = (seed, source)
+            tasks[pools[source].submit(job.ask, source, *seed)] = (seed, source)
     return tasks
 
 
-def mix(tasks, keys, shown, shares, level, limit, pool, send, job, before=()):
+def mix(tasks, keys, shown, shares, level, limit, send, job, before=(), quick=0):
     """Набрать список из всех источников сразу, соблюдая их доли. Вернуть то же, что stream.
 
-    С send трек уходит дальше, как только он одобрен, от какого бы источника ни пришёл, пока доля источника
-    не выбрана. Без send сначала дожидаемся всех ответов. Недобор источника делят остальные по своим долям.
+    Первые quick треков уходят в send из первых же ответов. Остальные выбираются, когда ответили все: тогда видно,
+    что советуют сразу несколько источников, и список опирается на большее число отправных точек.
+    Недобор источника делят остальные по своим долям.
     """
     shares = {source: share for source, share in shares.items() if share}
     waiting = {source: sum(name == source for _, name in tasks.values()) for source in shares}
-    given, dry, approved = dict.fromkeys(shares, 0), set(), set()
+    given, dry = dict.fromkeys(shares, 0), set()
     results, chosen, late = [], list(before), False
 
     def quotas():
@@ -828,105 +794,73 @@ def mix(tasks, keys, shown, shares, level, limit, pool, send, job, before=()):
 
     def fresh():
         taken = {key for key, _ in chosen}
-        found = {key: item for key, item in rank(results, level).items() if key not in keys and key not in taken}
-        for key in approved & set(found):
-            found[key]["check"] = False
-        return found
-
-    def unchecked(found):
-        return {key: item for key, item in found.items() if item.get("check") and key not in job.rejected}
+        return {key: item for key, item in rank(results, level).items() if key not in keys and key not in taken}
 
     def ready():
-        return {key: item for key, item in fresh().items() if key not in shown and not item.get("check")}
+        return {key: item for key, item in fresh().items() if key not in shown}
 
     def give(pairs):
         return not pairs or not send or send([item for _, item in pairs])
 
     def settle():
-        """Добрать доли источников, которые уже ответили обо всём, чередуя источники."""
-        done = [source for source in shares if not waiting[source] and source not in dry]
-        if not done:
-            return []
-        found, added = ready(), []
-        lanes = {source: select({key: item for key, item in found.items() if source in item["sources"]}, {}, len(found),
-                                [item for _, item in chosen]) for source in done}
+        """Добрать доли источников, чередуя источники, а внутри каждого — отправные точки."""
+        found, added, used, per_artist = ready(), [], {}, {}
+
+        def count(item):
+            for counts, name in ((used, item["seeds"][0]), (per_artist, norm(item["artist"]))):
+                counts[name] = counts.get(name, 0) + 1
+        for _, item in chosen:
+            count(item)
         while len(chosen) < limit:
             wanted = quotas()
-            short = [source for source in done if source not in dry and given[source] < wanted[source]]
+            short = [source for source in shares if source not in dry and given[source] < wanted[source]]
             if not short:
                 break
             source = min(short, key=lambda name: given[name] / shares[name])
-            taken, artists_taken = {key for key, _ in chosen}, [norm(item["artist"]) for _, item in chosen]
-            pair = next((pair for pair in lanes[source] if pair[0] not in taken
-                         and artists_taken.count(norm(pair[1]["artist"])) < PER_ARTIST), None)
-            if pair:
-                given[source] += 1
-                chosen.append(pair)
-                added.append(pair)
-                continue
-            more = {key: item for key, item in unchecked(fresh()).items() if source in item["sources"] and key not in shown}
-            if not more:
+            key = min((key for key, item in found.items()
+                       if source in item["sources"] and per_artist.get(norm(item["artist"]), 0) < PER_ARTIST),
+                      key=lambda key: (used.get(found[key]["seeds"][0], 0), -found[key]["score"]), default=None)
+            if key is None:
                 dry.add(source)
-            elif any(waiting.values()):
-                # Проверка остановила бы приём ответов: отложим её до последнего из них.
-                done.remove(source)
-            else:
-                best = dict(sorted(more.items(), key=lambda pair: -pair[1]["score"])[:2 * limit])
-                good = verified(best, pool, job)
-                approved.update(good)
-                if not good:
-                    dry.add(source)
-                lanes[source] = select(good, {}, len(good), [item for _, item in chosen])
+                continue
+            pair = key, found.pop(key)
+            count(pair[1])
+            given[source] += 1
+            chosen.append(pair)
+            added.append(pair)
         return added
 
-    def outcome():
-        job.note("Взято из источников: " + ", ".join(f"{NAMES[source]} — {count}" for source, count in given.items()))
-        left = fresh()
-        # Ролик, не найденный в каталоге, мог прийти и из другого источника: тогда он отсеян не поэтому.
-        job.considered.update(job.rejected)
-        job.rejected.difference_update(key for key, item in left.items() if not item.get("check"))
-        return chosen, len(chosen) + len(left), late
-
-    def accept(task):
-        seed, source = tasks[task]
-        waiting[source] -= 1
-        results.append((seed, {source: task.result()}))
-        job.consider(results[-1][1])
-        return seed, source
-
     until, pending = time.monotonic() + DEADLINE, set(tasks)
-    while pending and len(chosen) < limit:
+    while pending:
         done, pending = wait(pending, timeout=max(0, until - time.monotonic()), return_when=FIRST_COMPLETED)
         if not done:
             late = True
             break
         for task in done:
-            seed, source = accept(task)
-            need = min(quotas()[source] - given[source], limit - len(chosen))
+            seed, source = tasks[task]
+            waiting[source] -= 1
+            results.append((seed, {source: task.result()}))
+            job.consider(results[-1][1])
+            need = min(quotas()[source] - given[source], len(before) + quick - len(chosen), limit - len(chosen))
             if not send or need <= 0:
                 continue
             # Равная доля от каждой точки, о которой источник ещё не ответил: так список разнообразнее.
-            count = min(need, -(-need // (waiting[source] + 1)))
+            share = min(need, -(-need // (waiting[source] + 1)))
             pairs = select({key: item for key, item in ready().items() if source in item["sources"] and seed in item["seeds"]},
-                           {}, count, [item for _, item in chosen])
+                           {}, share, [item for _, item in chosen])
             given[source] += len(pairs)
             chosen.extend(pairs)
             if not give(pairs):
-                return outcome()
-        if send and not give(settle()):
-            return outcome()
-    waiting = dict.fromkeys(shares, 0)
-    if not give(settle()):
-        return outcome()
-    if len(chosen) < limit:
-        # Свежего проверенного не хватило: сверяем оставшиеся ролики и добираем показанное раньше.
-        left = {key: item for key, item in fresh().items() if not (item.get("check") and key in job.rejected)}
-        pairs = select(verified(left, pool, job), shown, limit - len(chosen), [item for _, item in chosen])
+                return chosen, len(chosen) + len(fresh()), late
+    if give(settle()) and len(chosen) < limit:
+        # Свежего не хватило: добираем показанное раньше.
+        pairs = select(fresh(), shown, limit - len(chosen), [item for _, item in chosen])
         for _, item in pairs:
             given[item["sources"][0]] += 1
         chosen.extend(pairs)
         give(pairs)
-    return outcome()
+    job.note("Взято из источников: " + ", ".join(f"{NAMES[source]} — {count}" for source, count in given.items()))
+    return chosen, len(chosen) + len(fresh()), late
 
 
 def checked(limit, level, source, shares=None):
@@ -969,13 +903,15 @@ def any_run():
     return current_run(REQUEST_PLAYLIST_ID) or current_run()
 
 
-def start(limit=25, level="known", source="auto", download=True, job_id=None, shares=None, about=None, recent=None):
+def start(limit=25, level="known", source="auto", download=True, job_id=None, shares=None, about=None, recent=None,
+          quick=QUICK):
     """Подбирать в фоне и сразу отправлять найденное в очередь. Вернуть (номер, новый ли это подбор).
 
     Повторная команда во время подбора не запускает второй: плеер может прислать её несколько раз.
     Волна о другом треке или исполнителе заменяет ту, что ещё подбирается.
     recent — это продолжение волны job_id о about, а в нём прослушанные из неё треки. Ни одну волну оно не заменяет,
     а новый заказ прекращает его, даже если он о том же.
+    quick — сколько первых треков взять из первых ответов; 0 — музыка ещё играет, и можно дождаться всех.
     """
     options, about = checked(limit, level, source, shares), checked_about(about)
     playlist_id = playlist_of(about)[0]
@@ -993,7 +929,7 @@ def start(limit=25, level="known", source="auto", download=True, job_id=None, sh
             portions.begin(key)
         else:
             portions.reopen(key)
-        threading.Thread(target=run, args=(key, start_job(key, about), options, download, epoch, about, recent), daemon=True).start()
+        threading.Thread(target=run, args=(key, start_job(key, about), options, download, epoch, about, recent, quick), daemon=True).start()
     except Exception:
         finish_run(playlist_id, key)
         raise
@@ -1006,7 +942,7 @@ def finish_run(playlist_id, key):
             del running[playlist_id]
 
 
-def run(key, job, options, download, epoch, about=None, recent=None):
+def run(key, job, options, download, epoch, about=None, recent=None, quick=QUICK):
     batch, (playlist_id, title) = (str(uuid.uuid4()), time.time()), playlist_of(about)
 
     def send(items):
@@ -1034,7 +970,7 @@ def run(key, job, options, download, epoch, about=None, recent=None):
         return True
 
     try:
-        result = recommend(*options, job=job, send=send, about=about, recent=recent)
+        result = recommend(*options, job=job, send=send, about=about, recent=recent, quick=quick)
         if not result.pop("items") and (reasons := {row["error"] for row in job.sources() if row["error"]}) and not job.offers_found():
             job.error = "Источники не ответили: " + "; ".join(sorted(reasons))
         job.result = result
@@ -1077,7 +1013,7 @@ def neighbours(job, chosen, artist):
         offers = [(seed, {source: found}) for seed, source, found in job.offers]
     others = sorted(rank(offers, "mixed").items(), key=lambda pair: -pair[1]["score"])
     picked, used = [], {norm(artist)}
-    for item in [item for _, item in chosen] + [item for _, item in others if not item.get("check")]:
+    for item in [item for _, item in chosen] + [item for _, item in others]:
         if len(picked) < NEAR and norm(item["artist"]) not in used:
             used.add(norm(item["artist"]))
             picked.append((item["artist"], item["title"]))
@@ -1109,7 +1045,8 @@ class Weave:
             self.own = []
 
 
-def recommend(limit=25, level="known", source="auto", shares=None, job_id=None, job=None, send=None, about=None, recent=None):
+def recommend(limit=25, level="known", source="auto", shares=None, job_id=None, job=None, send=None, about=None, recent=None,
+              quick=0):
     """Подобрать треки. Без send ничего не ищет в Soulseek и не ставит в очередь. about — волна по треку, исполнителю или избранному.
 
     recent — прослушанные треки этой волны: вторая половина списка подбирается похожей на случайные из них.
@@ -1169,15 +1106,16 @@ def recommend(limit=25, level="known", source="auto", shares=None, job_id=None, 
     def ask_about(seeds, count, keys, shown, before=()):
         """Спросить о похожем на seeds и дополнить before до count треков."""
         nonlocal total, late
+        now = max(0, quick - (len(before) - len(own)))
         if source == "all":
-            asked = ask_all(seeds, shares, count - len(before), job, pools, inner)
+            asked = ask_all(seeds, shares, job, pools, count - len(before))
         else:
             asked = {outer.submit(collect, seed, source, job, inner): seed for seed in seeds}
         tasks.update(asked)
         if source == "all":
-            chosen, total, slow = mix(asked, keys, shown, shares, level, count, inner, push, job, before)
+            chosen, total, slow = mix(asked, keys, shown, shares, level, count, push, job, before, now)
         elif send:
-            chosen, total, slow = stream(asked, keys, shown, level, count, inner, push, job, before)
+            chosen, total, slow = stream(asked, keys, shown, level, count, push, job, before, now)
         else:
             done, slow = wait(asked, timeout=DEADLINE)
             results = [(asked[task], task.result()) for task in asked if task in done]
@@ -1185,10 +1123,6 @@ def recommend(limit=25, level="known", source="auto", shares=None, job_id=None, 
                 job.consider(found)
             taken = {key for key, _ in before}
             merged = {key: item for key, item in rank(results, level).items() if key not in keys and key not in taken}
-            doubtful = sum(bool(item.get("check")) for item in merged.values())
-            if doubtful:
-                job.begin(f"Сверяю ролики YouTube с каталогом Deezer: {min(doubtful, 80)}")
-            merged = verified(merged, inner, job)
             total = len(before) + len(merged)
             chosen = [*before, *select(merged, shown, count - len(before), [item for _, item in before])]
         late = late or bool(slow)

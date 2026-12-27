@@ -245,12 +245,6 @@ def deezer_similar(artist, title, pick):
     return sorted(result, key=lambda item: item.pop("turn"))
 
 
-def deezer_has(artist, title):
-    """Есть ли песня в каталоге Deezer: отсев случайных роликов YouTube."""
-    return any(norm(item["artist"]["name"]) == norm(artist) and norm(clean_title(title)) in norm(item["title"])
-               for item in deezer_get("/search", q=f"{artist} {title}", limit=5))
-
-
 # ListenBrainz: открытые наборы данных, токен не нужен.
 listenbrainz_limit = Limiter(5, 1)
 
@@ -265,11 +259,10 @@ def listenbrainz_get(url, **params):
 def listenbrainz_similar(artist, title, pick):
     labs = "https://labs.api.listenbrainz.org/"
     if not title:
-        found = deezer_artist(artist)
-        popular = deezer_top(found["id"]) if found else []
+        popular = youtube_popular(artist)
         if not popular:
             return []
-        title = clean_title(pick(popular[:5])["title"])
+        title = pick(popular[:5])
     say(f"ищу песню «{title}»")
     known = listenbrainz_get(labs + "acr-lookup/json", artist_credit_name=artist, recording_name=title)
     if not known:
@@ -303,27 +296,70 @@ def youtube():
     return youtube_local.client
 
 
+def youtube_popular(artist):
+    """Названия песен исполнителя, самые заметные первыми."""
+    def load():
+        say(f"ищу песни «{artist}» в YouTube Music")
+        youtube_limit.wait()
+        return youtube().search(artist, filter="songs")
+    found = cached(("youtube songs", norm(artist)), lambda: youtube_call(load)) or []
+    return [clean_title(item["title"]) for item in found
+            if norm(artist) in [norm(one.get("name")) for one in item.get("artists") or []] and wanted(artist, item.get("title"))]
+
+
+# Приписки в заголовках клипов: с ними песню в Soulseek не найти.
+CLIP_TAIL = re.compile(r"\s+(?:\||/{1,2}|•|#).*$|\s*[|•].*$")
+CLIP_NOTE = re.compile(
+    r"[\s,.:]*\b(?:official\b.*|(?:music|lyrics?)\s+(?:video|audio)\b.*|(?:feat|ft|featuring|prod)\b\.?\s.*|при уч\..*|"
+    r"(?:официальн\w+\s+)?(?:клип|видео|аудио)|премьера\b.*)$", re.I)
+# Подборки и подписи каналов вместо названия песни.
+NOT_A_SONG = re.compile(r"[♥★☆►▶●]|\bcov\b|\b(?:full album|best of|mix|playlist|сборник|лучшие песни|хиты)\b", re.I)
+
+
+def clip_name(text):
+    """Имя или название из заголовка клипа без приписок."""
+    text, before = unicodedata.normalize("NFKC", str(text or "")), None
+    while text != before:  # Скобки бывают вложенными.
+        before, text = text, re.sub(r"\s*[(\[][^()\[\]]*[)\]]", "", text)
+    short = CLIP_NOTE.sub("", CLIP_TAIL.sub("", text))
+    return (short if norm(short) else text).strip(" -–—|.,\"'«»“”")
+
+
 def youtube_track(item):
-    """Исполнитель и название: у официального аудио они точны, у клипов записаны в заголовке."""
+    """Исполнитель и название: у официального аудио они точны, у клипов записаны в заголовке.
+
+    Пустые строки — это не песня.
+    """
     author, title = ((item.get("artists") or [{}])[0].get("name") or ""), item.get("title") or ""
     if item.get("videoType") == "MUSIC_VIDEO_TYPE_ATV":
         return author, clean_title(title)
-    parts = re.split(r"\s+[-–—]+\s+", BRACKETS.sub("", title), maxsplit=1)
-    return tuple(part.strip(" \"«»") for part in parts) if len(parts) == 2 else (author, clean_title(title))
+    if item.get("videoType") == "MUSIC_VIDEO_TYPE_PODCAST_EPISODE" or NOT_A_SONG.search(title):
+        return "", ""
+    parts = re.split(r"\s+[-–—]+\s+", unicodedata.normalize("NFKC", title), maxsplit=1)
+    name, song = map(clip_name, parts if len(parts) == 2 else (author, title))
+    # «Мельница: Дорога сна» на канале самой группы.
+    lead, _, rest = song.partition(":")
+    if rest and norm(lead) == norm(name):
+        song = clip_name(rest)
+    return name, song
 
 
-def youtube_radio(artist, title):
+def youtube_call(load):
+    """Обрыв связи или пустой ответ вместо данных: один повтор с новым подключением."""
     try:
-        return youtube_request(artist, title)
+        return load()
     except Exception:
-        # Обрыв связи или пустой ответ вместо данных: один повтор с новым подключением.
         youtube_local.__dict__.pop("client", None)
     try:
-        return youtube_request(artist, title)
+        return load()
     except requests.RequestException as exc:
         raise SourceError("YouTube Music: нет соединения") from exc
     except Exception as exc:  # Формат страниц YouTube меняется без предупреждения.
         raise SourceError(f"YouTube Music: неожиданный ответ ({type(exc).__name__})") from exc
+
+
+def youtube_radio(artist, title):
+    return youtube_call(lambda: youtube_request(artist, title))
 
 
 def youtube_request(artist, title):
@@ -339,16 +375,15 @@ def youtube_request(artist, title):
 
 def youtube_similar(artist, title, pick):
     if not title:
-        found = deezer_artist(artist)
-        popular = deezer_top(found["id"]) if found else []
+        popular = youtube_popular(artist)
         if not popular:
             return []
-        title = clean_title(pick(popular[:5])["title"])
+        title = pick(popular[:5])
     result = []
     for item in cached(("youtube", norm(artist), norm(title)), lambda: youtube_radio(artist, title)) or []:
         name, song = youtube_track(item)
         if wanted(name, song) and not UNWANTED.search(item.get("title") or ""):
-            result.append({"artist": name, "title": song, "popularity": None, "check": True,
+            result.append({"artist": name, "title": song, "popularity": None,
                            "url": f"https://music.youtube.com/watch?v={item['videoId']}"})
     return result
 
