@@ -269,7 +269,7 @@ def put_settings():
                                ("match_threshold", 10, 90), ("retry_match_threshold", 10, 90),
                                ("download_stall_seconds", 1, MAX_STALL_SECONDS), ("download_max_retries", 1, 5)):
             values[key] = max(low, min(high, int(body.get(key, current[key]))))
-        for key in ("retry_enabled", "burst_searches", "fast_search"):
+        for key in ("retry_enabled", "burst_searches", "fast_search", "prefer_mp3"):
             values[key] = str(bool(body.get(key, current[key]))).lower()
         if not values["slskd_url"].startswith(("http://", "https://")):
             raise ValueError("Укажите адрес slskd с http:// или https://")

@@ -17,7 +17,7 @@
         <span class="connection" id="connection-navidrome">Navidrome</span>
         <span class="connection" id="connection-search">Поиск</span>
       </div>
-      <span class="version-label">v0.0.31</span>
+      <span class="version-label">v0.0.32</span>
       <button class="icon-button" id="settings-open" aria-label="Настройки" aria-expanded="false" aria-controls="settings-panel" title="Настройки">⚙</button>
     </div>
   </header>
@@ -251,6 +251,7 @@
       <label>Совпадение, %<input name="retry_match_threshold" type="number" min="10" max="90" required></label>
     </div>
     <h3>Скачивание</h3>
+    <label class="toggle-row"><span>Предпочитать MP3 320<small>FLAC берётся, если он скачается намного быстрее или подходящего MP3 нет. Если выключить, предпочтение у FLAC.</small></span><input name="prefer_mp3" type="checkbox"></label>
     <label>Сколько ждать очереди у пира, сек<input name="download_stall_seconds" type="number" min="1" max="86400" required><small>Затем приложение берёт другой источник. Меньше — быстрее, больше — выше шанс дождаться лучшего файла.</small></label>
     <label>Сколько раз менять источник<input name="download_max_retries" type="number" min="1" max="5" required></label>
     <button class="primary full">Сохранить настройки</button>

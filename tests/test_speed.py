@@ -203,7 +203,7 @@ def test_race_is_only_for_first_wave_tracks(client, slskd, add_track):
     slskd.responses = [peer("a", FLAC), peer("b", speed=3_000_000)]
     for key in ("later", "other"):
         searches.process_track(key)
-        assert (get_track(key)["username"], get_track(key)["race"]) == ("a", None)
+        assert (get_track(key)["username"], get_track(key)["race"]) == ("b", None)
 
 
 def test_rest_of_wave_waits_for_first_tracks(client, slskd, add_track):
@@ -249,3 +249,46 @@ def test_late_file_is_moved_quickly(client, add_track, base):
         conn.execute("UPDATE tracks SET updated=?", (time.time() - 1.5,))
     downloads.move_pending_files()
     assert get_track("t")["local_path"] == "Загрузки/Feather.mp3"
+
+
+def sized(username, name, megabytes, speed, free=True, bitrate=None, length=252):
+    return {"username": username, "hasFreeUploadSlot": free, "uploadSpeed": speed,
+            "files": [{"filename": name, "size": megabytes * 1_000_000, "bitRate": bitrate, "length": length}]}
+
+
+@pytest.mark.parametrize("mp3, flac, expected", [
+    ((10, 1_000_000), (30, 1_000_000), "mp3"),  # равные пиры
+    ((10, 500_000), (30, 3_000_000), "mp3"),  # FLAC быстрее всего на 10 секунд
+    ((10, 200_000), (30, 3_000_000), "flac"),  # 50 секунд против 10
+    ((10, 1_000_000, False), (30, 3_000_000), "flac"),  # MP3 пришлось бы ждать
+])
+def test_flac_only_when_much_faster(client, slskd, add_track, mp3, flac, expected):
+    slskd.responses = [sized("flac", FLAC, *flac), sized("mp3", MP3, *mp3)]
+    add_track("usual", status="claimed", batch_id="x")
+    add_track("wave", status="claimed", playlist_id="my_wave")
+    for key in ("usual", "wave"):
+        searches.process_track(key)
+        assert get_track(key)["username"] == expected
+
+
+def test_unknown_bitrate_is_calculated(client, slskd, add_track):
+    slskd.responses = [sized("low", MP3, 4, 5_000_000), sized("high", MP3, 10, 5_000_000)]
+    add_track(status="claimed")
+    searches.process_track("t")
+    assert (get_track("t")["username"], get_track("t")["bitrate"]) == ("high", 317)
+
+
+def test_flac_can_be_preferred(client, slskd, add_track):
+    assert client.get("/api/settings").json["prefer_mp3"] is True
+    client.put("/api/settings", json={"prefer_mp3": False})
+    slskd.responses = [sized("flac", FLAC, 30, 1_000_000), sized("mp3", MP3, 10, 1_000_000, bitrate=320)]
+    add_track(status="claimed")
+    searches.process_track("t")
+    assert get_track("t")["username"] == "flac"
+
+
+def test_race_does_not_mix_mp3_with_flac(client, slskd, add_track):
+    slskd.responses = [sized("flac", FLAC, 30, 5_000_000), sized("mp3", MP3, 10, 1_000_000)]
+    add_track(status="claimed", playlist_id="my_wave")
+    searches.process_track("t")
+    assert (get_track("t")["username"], get_track("t")["race"]) == ("mp3", None)

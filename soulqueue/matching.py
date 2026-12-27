@@ -18,6 +18,12 @@ FUZZY_MINIMUM = 0.8
 CONFIDENT_SCORE = 0.7
 # Насколько совпадение может уступать лучшему, чтобы файл считался той же записью.
 SAME_MATCH = 0.1
+# Сжатый файл не ниже этого битрейта считается хорошим: сюда входит и MP3 V0 с переменным битрейтом.
+GOOD_BITRATE = 220
+# На сколько секунд быстрее должен скачиваться файл без потерь, чтобы его взяли вместо MP3 320.
+LOSSLESS_HANDICAP = 25
+# Скорости пиров, байт/с: выше первой разница уже не важна, вторая — предположение, если пир её не сообщил.
+TOP_SPEED, UNKNOWN_SPEED = 5_000_000, 300_000
 
 
 def words(value):
@@ -89,29 +95,48 @@ def number(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
 
 
-def source_bonus(peer, file, extension):
-    """Поправка к порядку: качество файла и доступность пира. На порог не влияет."""
-    bitrate = number(file.get("bitRate"))
+def is_lossless(filename):
+    return os.path.splitext(filename)[1].lower() in LOSSLESS_EXTS
+
+
+def file_bitrate(file, extension):
+    """Битрейт в кбит/с; если пир его не сообщил, у сжатого файла он считается по размеру и длительности."""
+    bitrate, length = number(file.get("bitRate")), number(file.get("length"))
+    if not bitrate and length > 0 and extension not in LOSSLESS_EXTS:
+        bitrate = min(320, number(file.get("size")) * 8 / length / 1000)
+    return int(bitrate) or None
+
+
+def download_seconds(size, speed):
+    """Примерное время скачивания, если пир отдаёт с заявленной скоростью."""
+    return number(size) / min(TOP_SPEED, number(speed) or UNKNOWN_SPEED)
+
+
+def source_bonus(peer, file, extension, bitrate, prefer_mp3=True):
+    """Поправка к порядку: формат, ожидаемое время скачивания и доступность пира. На порог не влияет."""
     if extension in LOSSLESS_EXTS:
-        bonus = 0.06
-    elif bitrate >= 320:
+        bonus = 0.0 if prefer_mp3 else 0.1
+    elif not bitrate:
+        bonus = 0.01
+    elif bitrate >= 310:
         bonus = 0.05
-    elif bitrate >= 256:
+    elif bitrate >= GOOD_BITRATE:
         bonus = 0.04
     elif bitrate >= 192:
         bonus = 0.02
-    elif bitrate:
-        bonus = -0.05
     else:
-        bonus = 0.0
+        bonus = -0.05
     if peer.get("hasFreeUploadSlot") or number(peer.get("freeUploadSlots")) > 0:
-        bonus += 0.06
-    bonus -= min(0.06, number(peer.get("queueLength")) / 500 * 0.06)
-    return bonus + min(0.02, number(peer.get("uploadSpeed")) / 5_000_000 * 0.02)
+        bonus += 0.08
+    bonus -= min(0.04, number(peer.get("queueLength")) / 500 * 0.04)
+    # Разница между MP3 320 и FLAC (0,05) равна LOSSLESS_HANDICAP секундам: FLAC выигрывает, только если он быстрее на столько.
+    seconds = download_seconds(file.get("size"), peer.get("uploadSpeed"))
+    bonus -= min(0.12, seconds * 0.05 / LOSSLESS_HANDICAP)
+    return bonus + min(0.005, number(peer.get("uploadSpeed")) / TOP_SPEED * 0.005)
 
 
-def rank_files(responses, title, excluded_sources=None):
-    """Все подходящие аудиофайлы, лучший первым."""
+def rank_files(responses, title, excluded_sources=None, prefer_mp3=True):
+    """Все подходящие аудиофайлы, лучший первым. Формат и скорость сравниваются у почти одинаковых совпадений."""
     excluded = {(str(source[0]).casefold(), str(source[1]).replace("\\", "/").casefold())
                 for source in (excluded_sources or []) if isinstance(source, (list, tuple)) and len(source) == 2}
     ranked = []
@@ -131,15 +156,17 @@ def rank_files(responses, title, excluded_sources=None):
             score = match_score(title, filename)
             if score <= 0:
                 continue
-            ranked.append((score + source_bonus(peer, file, extension), {
+            bitrate = file_bitrate(file, extension)
+            ranked.append((score + source_bonus(peer, file, extension, bitrate, prefer_mp3), {
                 "username": username, "filename": filename, "size": int(number(file.get("size"))),
-                "score": round(score, 3), "bitrate": int(number(file.get("bitRate"))) or None,
+                "score": round(score, 3), "bitrate": bitrate,
                 "length": int(number(file.get("length"))) or None,
                 "free_slot": bool(peer.get("hasFreeUploadSlot") or number(peer.get("freeUploadSlots")) > 0),
                 "queue": int(number(peer.get("queueLength"))),
                 "speed": int(number(peer.get("uploadSpeed"))),
             }))
-    ranked.sort(key=lambda item: item[0], reverse=True)
+    closest = max((item["score"] for _, item in ranked), default=0)
+    ranked.sort(key=lambda pair: (pair[1]["score"] >= closest - SAME_MATCH, pair[0]), reverse=True)
     return [item for _, item in ranked]
 
 
@@ -157,13 +184,18 @@ def confident_file(ranked, threshold):
 
 
 def quick_options(ranked, threshold, exclude_users=()):
-    """Сжатые файлы хорошего качества у свободных пиров, если совпадение не хуже лучшего; самые быстрые первыми."""
+    """Файлы хорошего качества у свободных пиров, если совпадение не хуже лучшего; первыми те, что скачаются раньше.
+
+    Файл без потерь опережает сжатый, только если скачается заметно быстрее.
+    """
     closest = max((item["score"] for item in ranked), default=0)
     minimum = max(threshold, closest - 0.05)
     options = [item for item in ranked if item["score"] >= minimum and item["free_slot"]
-               and (item["bitrate"] or 0) >= 256 and item["username"] not in exclude_users
-               and os.path.splitext(item["filename"])[1].lower() not in LOSSLESS_EXTS]
-    return sorted(options, key=lambda item: -(item.get("speed") or 0))
+               and (is_lossless(item["filename"]) or (item["bitrate"] or 0) >= GOOD_BITRATE)
+               and item["username"] not in exclude_users]
+    return sorted(options, key=lambda item: (
+        download_seconds(item["size"], item.get("speed")) + LOSSLESS_HANDICAP * is_lossless(item["filename"]),
+        -(item.get("speed") or 0)))
 
 
 def quick_file(ranked, threshold, exclude_users=()):

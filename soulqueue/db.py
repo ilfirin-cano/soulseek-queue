@@ -216,7 +216,7 @@ def settings():
         result[key] = int(result[key])
     result["download_stall_seconds"] = max(1, min(config.MAX_STALL_SECONDS, result["download_stall_seconds"]))
     result["download_max_retries"] = max(1, min(5, result["download_max_retries"]))
-    for key in ("retry_enabled", "burst_searches", "fast_search", "paused"):
+    for key in ("retry_enabled", "burst_searches", "fast_search", "prefer_mp3", "paused"):
         result[key] = result[key].lower() == "true"
     return result
 

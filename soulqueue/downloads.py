@@ -11,7 +11,7 @@ from .config import (DOWNLOAD_DESTINATION_PATH, DOWNLOADING, FINISHED, MAX_MOVE_
                      WAVE_PLAYLISTS, sql_list)
 from .db import connect, get_track, settings, update_track
 from .files import find_completed_file, move_completed_file
-from .matching import quick_file, spare_file
+from .matching import download_seconds, is_lossless, quick_file, quick_options, spare_file
 from .playlists import sync_navidrome_playlist
 from .slskd import api_request, cancel_race, cancel_transfer, flatten_transfer_files, quote, same_file
 
@@ -136,11 +136,15 @@ def start_download(track_id):
             if active >= START_DOWNLOADS:
                 update_track(track_id, only_status=("found",), result="Найдено · скачивание начнётся после первых треков волны")
                 return False
-            # Сжатый файл выбирается только теперь: придержанные треки качаются уже в обычном качестве.
+            # Самый быстрый файл выбирается только теперь: придержанные треки качаются уже по обычным правилам.
             ranked = parsed(track["candidates"])
             score = next((item["score"] for item in ranked if (item["username"], item["filename"]) == source_of(track)), 1)
             quick = quick_file(ranked, score - 0.05)
-            race = quick_file(ranked, quick["score"] - 0.05, (quick["username"],)) if quick and ready + active < RACE_TRACKS else None
+            race = None
+            if quick and ready + active < RACE_TRACKS:
+                # Гонку выигрывает тот, кто раньше начал, поэтому сжатый файл не соревнуется с большим FLAC.
+                race = next((item for item in quick_options(ranked, quick["score"] - 0.05, (quick["username"],))
+                             if is_lossless(quick["filename"]) or not is_lossless(item["filename"])), None)
             return schedule_download(track_id, quick, race=race)
         return schedule_download(track_id)
 
@@ -354,7 +358,8 @@ def replace_slow(track, transfer, cfg, elapsed):
     if speed >= SLOW_SPEED or (size - received) / max(speed, 1) <= SLOW_REMAINING or int(track["download_retry_count"] or 0) >= 2:
         return
     spare = spare_of(track, cfg)
-    if spare and (spare.get("speed") or 0) > max(SLOW_SPEED, speed * 3):
+    if (spare and (spare.get("speed") or 0) > max(SLOW_SPEED, speed * 3)
+            and download_seconds(spare["size"], spare["speed"]) < (size - received) / max(speed, 1) / 2):
         recover_download(track, transfer, f"скорость {speed / 1000:.0f} КБ/с")
 
 

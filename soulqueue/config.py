@@ -18,6 +18,8 @@ DEFAULTS = {
     "burst_searches": os.environ.get("BURST_SEARCHES", "false").lower() == "true",
     # Забирать результаты поиска раньше и начинать «Мою волну» с быстрых файлов.
     "fast_search": os.environ.get("FAST_SEARCH", "true").lower() == "true",
+    # Брать MP3 320, а FLAC — только если он скачается намного быстрее.
+    "prefer_mp3": os.environ.get("PREFER_MP3", "true").lower() == "true",
     "lastfm_api_key": os.environ.get("LASTFM_API_KEY", ""),
     "lastfm_shared_secret": os.environ.get("LASTFM_SHARED_SECRET", ""),
     "lastfm_username": os.environ.get("LASTFM_USERNAME", ""),

@@ -88,7 +88,7 @@ def process_track(track_id):
             if not found:
                 return
             responses, search_state, early = found
-            ranked = rank_files(responses, track["title"], excluded)
+            ranked = rank_files(responses, track["title"], excluded, cfg["prefer_mp3"])
             best = confident_file(ranked, threshold / 100) if early else None
             if early and not best and not _stopped_since(epoch):
                 update_track(track_id, search_id=None, result="Точного файла у свободного пира пока нет · полный поиск")
@@ -102,7 +102,7 @@ def process_track(track_id):
                     responses = [*found[0], *(peer for peer in responses
                                               if isinstance(peer, dict) and peer.get("username") not in users)]
                     search_state = found[1]
-                    ranked = rank_files(responses, track["title"], excluded)
+                    ranked = rank_files(responses, track["title"], excluded, cfg["prefer_mp3"])
         except Exception as exc:
             if _stopped_since(epoch):
                 back_to_queue()

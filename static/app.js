@@ -356,7 +356,7 @@ $('#files-close').onclick = () => $('#files-dialog').close();
 
 /* Настройки */
 const settingsPanel = $('#settings-panel'), settingsForm = $('#settings-form');
-const CHECKBOXES = ['retry_enabled', 'burst_searches', 'fast_search'];
+const CHECKBOXES = ['retry_enabled', 'burst_searches', 'fast_search', 'prefer_mp3'];
 function toggleSettings(open) {
   settingsPanel.hidden = !open;
   $('#settings-open').setAttribute('aria-expanded', String(open));
