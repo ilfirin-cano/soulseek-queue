@@ -93,18 +93,23 @@ def quick_part(body):
 def start():
     """Заказать следующую порцию. Пока одна подбирается, вторая не начинается."""
     body, at = json_body(), time.time()
-    sent = ", ".join(f"{name}: {body[name]}" for name in ("limit", "level", "source", "source_shares", "about", "ahead") if name in body)[:300]
+    sent = ", ".join(f"{name}: {body[name]}" for name in ("limit", "level", "source", "source_shares", "about", "ahead", "fresh") if name in body)[:300]
     # Строка пишется после запуска: новый подбор начинает подробный лог заново.
     asked = f"POST /api/v1/wave · {sent or 'без параметров'}"
     try:
-        wave.checked(body.get("limit", 15), str(body.get("level", "known")), str(body.get("source", "auto")), body.get("source_shares"))
+        fresh = body.get("fresh") is True and not body.get("about")
+        level = str(body.get("level") or wave.saved_level(body.get("about")))
+        wave.checked(body.get("limit", 15), level, str(body.get("source", "auto")), body.get("source_shares"))
         about, quick = asked_about(body.get("about")), quick_part(body)
 
         def place():
-            if not about and (waiting := autofill.shared_portion()):
+            if not about and not fresh and (waiting := autofill.shared_portion()):
                 return waiting, False
-            return wave.start(body.get("limit", 15), str(body.get("level", "known")), str(body.get("source", "auto")),
-                              shares=body.get("source_shares"), about=about, quick=quick)
+            placed = wave.start(body.get("limit", 15), level, str(body.get("source", "auto")),
+                                shares=body.get("source_shares"), about=about, quick=quick, fresh=fresh)
+            if fresh and placed[1]:
+                autofill.started_over(placed[0])
+            return placed
         portion_id, started = portions.once(request_id(body), place)
     except (TypeError, ValueError) as exc:
         wave.log_event("api", f"{asked} → отклонено: {exc}"[:600], at)
@@ -133,6 +138,34 @@ def more(portion_id):
         return jsonify(error="Это уже не текущая волна по запросу."), 409
     wave.log_event("api", f"{asked} → {'начат подбор продолжения' if started else 'прежние треки ещё в работе, новый подбор не нужен'}")
     return jsonify(id=portion_id, started=started), 202
+
+
+@bp.get("/wave/mine")
+def mine():
+    """Что сейчас в «Моей волне», даже если порцию заказало автопополнение."""
+    result = autofill.mine()
+    note("mine", f"GET /api/v1/wave/mine → {'подбирается, ' if result['picking'] else ''}готово {len(result['tracks'])}, "
+                 f"ещё в работе {len(result['pending'])}")
+    return jsonify(result)
+
+
+@bp.get("/waves")
+def waves():
+    """Какие бывают волны и как они настроены: новая волна появляется в плеере без его обновления."""
+    note("waves", "GET /api/v1/waves · список волн", REPEAT_SECONDS)
+    return jsonify(waves=wave.catalog(), levels=[{"id": level, "title": title} for level, title in wave.LEVELS.items()])
+
+
+@bp.put("/waves/<kind>")
+def tune(kind):
+    """Запомнить настройки одной волны. Они действуют и на автопополнение, и на продолжение."""
+    level = str(json_body().get("level"))
+    try:
+        wave.save_level(kind, level)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    wave.log_event("api", f"PUT /api/v1/waves/{kind} → {wave.LEVELS[level].lower()}")
+    return jsonify(next(item for item in wave.catalog() if item["kind"] == kind))
 
 
 @bp.get("/wave/<portion_id>")

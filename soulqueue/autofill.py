@@ -116,8 +116,8 @@ def stock(watched):
     ready = sum(not entry["heard_at"] for entry in entries) - len(passed)
     with connect() as db:
         row = db.execute(f"""SELECT COUNT(*) AS every,COALESCE(SUM(created>?),0) AS fresh FROM tracks
-            WHERE playlist_id=? AND download_enabled=1 AND status IN {UNFINISHED}""",
-                         (time.time() - FRESH_SECONDS, watched.playlist_id)).fetchone()
+            WHERE playlist_id=? AND created>=? AND download_enabled=1 AND status IN {UNFINISHED}""",
+                         (time.time() - FRESH_SECONDS, watched.playlist_id, playlists.begun_at(watched.playlist_id))).fetchone()
     return entries, passed, ready, row["fresh"], row["every"]
 
 
@@ -132,7 +132,7 @@ def tidy(watched, entries, passed):
         old = old[:-KEEP_HEARD]
     if not old:
         return False
-    playlists.hide_entries([entry["id"] for entry in old])
+    playlists.hide_entries([entry["id"] for entry in old], skipped_ids)
     if watched is REQUEST:
         portions.hide(watched.run, [entry["path"] for entry in old])
     missed = sum(entry["id"] in skipped_ids for entry in old)
@@ -192,12 +192,12 @@ def order(ready, fresh, every):
             MINE.note(f"новых треков мало ({ready}), но {tries} заказа подряд не помогли. "
                       f"Следующий — {time.strftime('%d.%m в %H:%M', time.localtime(at))} или раньше, если вы что-нибудь послушаете")
         return
-    portion, started = wave.start(PORTION, "known", "all", quick=0)
+    portion, started = wave.start(PORTION, level := wave.saved_level(), "all", quick=0)
     if not started:
         return
     MINE.id, MINE.at = portion, time.time()
     save_settings({"wave_autofill_tries": tries + 1, "wave_autofill_at": MINE.at, "wave_autofill_portion": portion})
-    MINE.note(f"новых треков готово {ready}, в работе {fresh}, нужно {STOCK}. Заказано ещё {PORTION}: известное, все источники")
+    MINE.note(f"новых треков готово {ready}, в работе {fresh}, нужно {STOCK}. Заказано ещё {PORTION}: {wave.LEVELS[level].lower()}, все источники")
 
 
 def exists(watched):
@@ -264,7 +264,7 @@ def extend(portion_id, about=None, quick=wave.QUICK):
             mark_heard(REQUEST, read_plays())
         except RuntimeError as exc:
             log.warning("Could not read plays: %s", exc)
-    _, started = wave.start(PORTION, "known", "all", job_id=run, about=known or about, recent=playlists.request_heard(RECENT), quick=quick)
+    _, started = wave.start(PORTION, wave.saved_level(known or about), "all", job_id=run, about=known or about, recent=playlists.request_heard(RECENT), quick=quick)
     if started:
         REQUEST.id, REQUEST.at = run, time.time()
     return started
@@ -280,6 +280,31 @@ def shared_portion():
         left = db.execute(f"""SELECT COUNT(*) FROM wave_portion_items p JOIN tracks t ON t.id=p.track_id
             WHERE p.portion_id=? AND t.status IN {UNFINISHED}""", (MINE.id,)).fetchone()[0]
     return MINE.id if left > STRAGGLERS else None
+
+
+def started_over(portion_id):
+    """Плеер начал «Мою волну» заново: её первая порция заменяет заказ автопополнения."""
+    MINE.id, MINE.at = portion_id, time.time()
+    save_settings({"wave_autofill_tries": 0, "wave_autofill_at": MINE.at, "wave_autofill_portion": ""})
+
+
+def mine():
+    """«Моя волна» для плеера: готовые треки и то, что уже подобрано, но ещё не скачано."""
+    entries = playlists._playlist_entries(MINE.playlist_id)
+    with connect() as db:
+        songs = dict(db.execute("SELECT path,navidrome_id FROM wave_portion_items WHERE navidrome_id IS NOT NULL ORDER BY id").fetchall())
+        # Порции автопополнения плеер не заказывал, поэтому незаконченные ищутся здесь.
+        ids = [row[0] for row in db.execute(f"""SELECT p.portion_id FROM wave_portion_items p JOIN tracks t ON t.id=p.track_id
+            WHERE t.playlist_id=? AND t.created>=? AND p.gone=0 AND p.navidrome_id IS NULL
+            AND (t.status IN {UNFINISHED} OR t.status='downloaded') GROUP BY p.portion_id ORDER BY MAX(p.id) DESC LIMIT 5""",
+                                            (MINE.playlist_id, playlists.begun_at(MINE.playlist_id)))]
+    run = wave.current_run()
+    pending = [item for portion_id in reversed(ids) for item in portions.payload(portion_id)["items"] if item["state"] in portions.PENDING]
+    return {"portion": run or MINE.id or (ids[0] if ids else None), "picking": bool(run), "paused": state.pause_event.is_set(),
+            "problem": current["error"] or obstacle(),
+            "tracks": [{"navidrome_id": songs[entry["path"]], "added": playlists.added_at(entry)}
+                       for entry in entries if entry["path"] in songs],
+            "pending": [{name: item[name] for name in ("artist", "title", "source", "state", "percent")} for item in pending]}
 
 
 def summary():

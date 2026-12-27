@@ -8,7 +8,7 @@ import threading
 import time
 
 from . import navidrome, state
-from .config import MAX_MOVE_ATTEMPTS, STATUS_GROUPS
+from .config import MAX_MOVE_ATTEMPTS, STATUS_GROUPS, WAVE_PLAYLISTS, sql_list
 from .db import connect
 from .playlists import library_file
 
@@ -153,6 +153,9 @@ def payload(portion_id):
         return None
     missing = [row for row in rows if row["path"] and not row["navidrome_id"] and not row["gone"] and library_file(row["path"])]
     found = _find_in_navidrome(missing) if missing else {}
+    with connect() as db:
+        added = dict(db.execute(f"""SELECT path,MAX(created,COALESCE(fresh_from,0)) FROM playlist_entries
+            WHERE removed_at IS NULL AND playlist_id IN {sql_list(WAVE_PLAYLISTS)}""").fetchall())
     now, items = time.time(), []
     for position, row in enumerate(rows, start=1):
         if row["gone"]:
@@ -161,7 +164,8 @@ def payload(portion_id):
         status, reason = _state(row, now)
         items.append({"position": position, "artist": row["artist"], "title": row["title"], "source": row["source"], "state": status,
                       "percent": row["download_percent"] if status == "downloading" else None,
-                      "navidrome_id": row["navidrome_id"] if status == "ready" else None, "reason": reason})
+                      "navidrome_id": row["navidrome_id"] if status == "ready" else None,
+                      "added": added.get(row["path"]) if status == "ready" else None, "reason": reason})
     picking = portion["finished"] is None
     return {"id": portion["id"], "created": portion["created"], "picking": picking,
             "done": not picking and not any(item["state"] in PENDING for item in items),

@@ -8,11 +8,12 @@ import re
 import sqlite3
 import threading
 import time
+import typing
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError as LateAnswers, as_completed, wait
 
 from . import navidrome, playlists, portions, state, wave_sources
-from .config import REQUEST_PLAYLIST_ID, WAVE_PLAYLIST_ID
+from .config import FINISHED, REQUEST_PLAYLIST_ID, STATUS_GROUPS, WAVE_PLAYLIST_ID, WAVE_PLAYLISTS
 from .db import connect, save_settings, settings
 from .wave_sources import NAMES, SourceError, norm, track_key
 
@@ -26,7 +27,14 @@ RECENT_SEEDS = 5    # от стольких случайных прослуша�
 OWN_SHARE = 4       # в волне по исполнителю каждая четвёртая песня его собственная
 STARRED_ALBUMS = 10  # из стольких случайных любимых альбомов берётся по песне
 RESERVES = ("deezer", "listenbrainz", "youtube")
-LEVELS = ("known", "mixed", "rare")
+LEVELS = {"known": "Известное", "mixed": "Вперемешку", "rare": "Редкое"}
+# Волны в том порядке и с теми словами, с какими их показывает плеер. now включается сразу, choose — после выбора песни или исполнителя.
+CATALOG = (
+    ("wave", PLAYLIST_NAME, "Новые треки по вашим прослушиваниям и любимым исполнителям", "main"),
+    ("starred", "Похожее на избранное", "Новые треки, похожие на любимые песни, альбомы и исполнителей", "now"),
+    ("track", "По треку", "Новые треки, похожие на выбранную песню", "choose"),
+    ("artist", "По исполнителю", "Песни исполнителя и новые треки, похожие на его музыку", "choose"),
+)
 SEEDS = 30
 WORKERS = 10        # столько отправных точек опрашивается одновременно: первые ответы не ждут запросов обо всех остальных
 # Запас спрашивается не обо всех точках: Deezer тратит на каждую до 10 запросов, а ListenBrainz просит не спешить.
@@ -40,7 +48,11 @@ DEADLINE = 40
 RUN_SECONDS = 300     # подбор, который идёт дольше, считается зависшим и не мешает следующему
 RESERVE_WAIT = 8      # ради скорости медленный запасной источник пропускается
 MAX_FAILURES = 4      # столько сбоев подряд отключают источник на DOWN_SECONDS
-SHOWN_DAYS = 30
+# Через сколько дней трек может вернуться: показанный, не найденный, скачанный и не прослушанный, прослушанный, пролистанный.
+RETURN_DAYS = {"shown": 1, "missing": 3, "unheard": 3, "heard": 5, "skipped": 7}
+FREE_DAYS = 14        # к этому дню трек снова равен новым
+RETURN_WEIGHT = .2    # во столько раз ниже оценка трека, который только что получил право вернуться
+FAMILIAR = 3          # уже прослушанных в списке не больше трети, пока хватает остальных
 MAX_ARTISTS = 300
 MAX_HISTORY = 200000
 
@@ -268,6 +280,35 @@ def choose_seeds(history, names, share=60, count=SEEDS):
     return chosen
 
 
+def saved_levels():
+    try:
+        saved = json.loads(settings()["wave_levels"])
+    except ValueError:
+        saved = {}
+    return {kind: saved.get(kind) if saved.get(kind) in LEVELS else "known" for kind, *_ in CATALOG}
+
+
+def saved_level(about=None):
+    """Известность, выбранная для волны о about; без него — для «Моей волны»."""
+    kind = about.get("kind") if isinstance(about, dict) else "wave"
+    return saved_levels().get(kind, "known")
+
+
+def save_level(kind, level):
+    levels = saved_levels()
+    if kind not in levels:
+        raise ValueError("Такой волны нет.")
+    if level not in LEVELS:
+        raise ValueError("Неизвестная настройка известности.")
+    save_settings({"wave_levels": json.dumps({**levels, kind: level})})
+
+
+def catalog():
+    levels = saved_levels()
+    return [{"kind": kind, "title": title, "description": text, "section": section, "level": levels[kind]}
+            for kind, title, text, section in CATALOG]
+
+
 def split(total, weights):
     """Разделить total на целые части пропорционально весам, чтобы сумма сошлась точно."""
     whole = sum(weights.values())
@@ -356,6 +397,15 @@ def label(seed):
     return " — ".join(part for part in seed if part)
 
 
+class Memory(typing.NamedTuple):
+    """Что волна помнит о треках: banned не предлагаются, early — только если больше нечего (с временем события),
+    weights — во сколько раз понижена оценка, familiar — уже прослушанные."""
+    banned: set
+    early: dict
+    weights: dict
+    familiar: set
+
+
 class Job:
     """Ход одного подбора: что делается сейчас, что уже сделано и что ответил каждый источник."""
 
@@ -367,7 +417,8 @@ class Job:
         self.trace = []
         # Всё, что прислали источники, и сведения, по которым видно, почему трек не выбран.
         self.offers, self.considered = [], set()
-        self.excluded, self.shown, self.chosen = set(), {}, None
+        self.memory, self.chosen = Memory(set(), {}, {}, set()), None
+        self.familiar_limit, self.lift = None, True
         # Для подбора с немедленным поиском: что уже передано в очередь и чем всё закончилось.
         self.items, self.done, self.error, self.result = [], False, None, None
         self.reserve_left = dict(RESERVE_SEEDS)
@@ -500,16 +551,20 @@ class Job:
             artist = key.split("\0")[0]
             per_artist[artist] = per_artist.get(artist, 0) + 1
 
+        full = self.familiar_limit is not None and len(self.memory.familiar.intersection(self.chosen)) >= self.familiar_limit
+
         def outcome(key):
             if key in self.chosen:
                 return "chosen"
-            if key in self.excluded:
+            if key in self.memory.banned:
                 return "owned"
             if key not in self.considered:
                 return "late"
-            if key in self.shown:
+            if key in self.memory.early:
                 return "shown"
-            return "artist" if per_artist.get(key.split("\0")[0], 0) >= PER_ARTIST else "spare"
+            if per_artist.get(key.split("\0")[0], 0) >= PER_ARTIST:
+                return "artist"
+            return "familiar" if key in self.memory.familiar and full else "spare"
         for key, entry in merged.items():
             entry["outcome"] = outcome(key)
         order = list(OUTCOMES)
@@ -522,8 +577,9 @@ OUTCOMES = {
     "chosen": "Выбраны",
     "spare": "Не вошли в список",
     "artist": f"Не вошли: уже выбрано {PER_ARTIST} трека этого исполнителя",
-    "shown": f"Уже предлагались за последние {SHOWN_DAYS} дней",
-    "owned": "Уже прослушаны, скачаны или стоят в очереди",
+    "familiar": "Не вошли: уже прослушанных в списке достаточно",
+    "shown": "Недавно уже были, вернутся через несколько дней",
+    "owned": "Сейчас в плейлисте или очереди либо были там меньше суток назад",
     "late": "Пришли, когда список был уже собран",
 }
 jobs, jobs_lock, latest = {}, threading.Lock(), None
@@ -642,54 +698,99 @@ def rank(results, level):
     return merged
 
 
-def excluded_keys(history):
-    """Уже слушали, скачали или поставили в очередь."""
-    keys, forgotten = {track_key(row[0], row[1]) for row in history}, float(settings()["wave_forgotten_at"])
-    with connect() as db:
-        # У записи плейлиста важно, когда добавлен сам трек, а не когда докачался файл.
-        titles = [row[0] for row in db.execute("""SELECT title FROM tracks WHERE created>:at UNION
-            SELECT e.title FROM playlist_entries e LEFT JOIN tracks t ON t.id=e.track_id
-            WHERE COALESCE(t.created,e.created)>:at""", {"at": forgotten})]
-        shown = {row["key"]: row["shown"] for row in db.execute("SELECT key,shown FROM wave_shown WHERE shown>?",
-                                                              (time.time() - SHOWN_DAYS * 86400,))}
-    for title in titles:
+def remember(history):
+    """Memory о прослушанном, скачанном и показанном. Любой трек когда-нибудь возвращается: сначала с пониженной оценкой."""
+    now, forgotten = time.time(), float(settings()["wave_forgotten_at"])
+    banned, early, weights, events = set(), {}, {}, []
+    familiar = {track_key(row[0], row[1]) for row in history}
+    events += [(track_key(row[0], row[1]), "heard", row[3]) for row in history]
+
+    def key_of(title):
         parts = re.split(r"\s+[-–—]\s+", title, maxsplit=1)
-        if len(parts) == 2:
-            keys.add(track_key(*parts))
-    return keys, shown
+        return track_key(*parts) if len(parts) == 2 else None
+    with connect() as db:
+        for row in db.execute("SELECT title,status,created,updated FROM tracks WHERE created>?", (forgotten,)):
+            if row["status"] in STATUS_GROUPS["not_found"] + STATUS_GROUPS["failed"]:
+                events.append((key_of(row["title"]), "missing", row["updated"]))
+            elif row["status"] in FINISHED:
+                events.append((key_of(row["title"]), "unheard", row["created"]))
+            else:
+                banned.add(key_of(row["title"]))
+        # У записи плейлиста важно, когда добавлен сам трек, а не когда докачался файл.
+        for row in db.execute("""SELECT e.* FROM playlist_entries e LEFT JOIN tracks t ON t.id=e.track_id
+                WHERE COALESCE(t.created,e.created)>?""", (forgotten,)):
+            key = key_of(row["title"])
+            if row["playlist_id"] in WAVE_PLAYLISTS and not row["removed_at"]:
+                banned.add(key)
+            elif row["heard_at"]:
+                familiar.add(key)
+                events.append((key, "heard", row["heard_at"]))
+            elif row["skipped_at"]:
+                events.append((key, "skipped", row["skipped_at"]))
+            else:
+                events.append((key, "unheard", max(row["created"], row["removed_at"] or 0)))
+        events += [(row["key"], "shown", row["shown"]) for row in db.execute("SELECT key,shown FROM wave_shown")]
+    for key, kind, at in events:
+        if not at:
+            weights[key] = RETURN_WEIGHT  # Когда слушали, неизвестно, но трек уже знаком.
+            continue
+        days, wait_days = max(0, now - at) / 86400, RETURN_DAYS[kind]
+        if days >= FREE_DAYS:
+            continue
+        if days < 1 and kind != "shown":
+            banned.add(key)
+        elif days < wait_days:
+            early[key] = max(at, early.get(key, 0))
+        grown = max(0, days - wait_days) / (FREE_DAYS - wait_days)
+        weights[key] = min(weights.get(key, 1), RETURN_WEIGHT + (1 - RETURN_WEIGHT) * grown)
+    banned.discard(None)
+    return Memory(banned, early, weights, familiar)
 
 
 def forget():
     """Снова разрешить показанное и уже имеющееся. Очередь, плейлисты и файлы не меняются."""
-    owned, shown = excluded_keys([])
     with connect() as db:
-        db.execute("DELETE FROM wave_shown")
+        shown = db.execute("DELETE FROM wave_shown").rowcount
+    memory = remember([])
     save_settings({"wave_forgotten_at": time.time()})
-    return {"shown": len(shown), "owned": len(owned)}
+    return {"shown": shown, "owned": len(memory.banned | memory.weights.keys())}
 
 
-def select(merged, shown, limit, before=()):
+def candidates(results, level, job, keys=(), taken=()):
+    """Предложения источников с учётом того, что волна помнит о треках; keys и taken пропускаются."""
+    merged = {key: item for key, item in rank(results, level).items() if key not in keys and key not in taken}
+    for key, item in merged.items():
+        item["score"] *= job.memory.weights.get(key, 1)
+        item["familiar"] = key in job.memory.familiar
+    return merged
+
+
+def select(merged, shown, limit, before=(), cap=None, lift=True):
     """Набрать список по кругу между отправными точками, не больше PER_ARTIST песен исполнителя.
 
     before — уже выбранные треки: их исполнители тоже считаются, а их отправные точки уступают очередь новым.
+    cap — сколько уже прослушанных может быть в списке; lift разрешает больше, если остальных не хватило.
     """
     chosen, per_artist, used = [], {}, {}
+    familiar = sum(bool(item.get("familiar")) for item in before)
     for item in before:
         artist, seed = norm(item["artist"]), item["seeds"][0]
         per_artist[artist] = per_artist.get(artist, 0) + 1
         used[seed] = used.get(seed, 0) + 1
 
-    def fill(candidates):
+    def fill(pairs, cap=None):
+        nonlocal familiar
         lanes = {}
-        for key, item in sorted(candidates, key=lambda pair: -pair[1]["score"]):
+        for key, item in sorted(pairs, key=lambda pair: -pair[1]["score"]):
             lanes.setdefault(item["seeds"][0], []).append((key, item))
         while lanes and len(chosen) < limit:
             least = min(used.get(seed, 0) for seed in lanes)
             for seed in [seed for seed in lanes if used.get(seed, 0) == least]:
                 while lanes[seed]:
                     key, item = lanes[seed].pop(0)
-                    artist = norm(item["artist"])
-                    if per_artist.get(artist, 0) < PER_ARTIST:
+                    artist, known = norm(item["artist"]), bool(item.get("familiar"))
+                    if per_artist.get(artist, 0) < PER_ARTIST and not (known and cap is not None and familiar >= cap):
+                        familiar += known
                         per_artist[artist] = per_artist.get(artist, 0) + 1
                         used[seed] = used.get(seed, 0) + 1
                         chosen.append((key, item))
@@ -699,8 +800,12 @@ def select(merged, shown, limit, before=()):
                 if len(chosen) >= limit:
                     return
 
-    fill([pair for pair in merged.items() if pair[0] not in shown])
-    # Свежего не хватило: добираем показанное раньше других.
+    fresh = [pair for pair in merged.items() if pair[0] not in shown]
+    fill(fresh, cap)
+    if cap is not None and lift:
+        taken = {key for key, _ in chosen}
+        fill([pair for pair in fresh if pair[0] not in taken])
+    # Свежего не хватило: добираем то, чему ещё рано возвращаться, начиная с самого давнего.
     for key, item in sorted(((key, item) for key, item in merged.items() if key in shown), key=lambda pair: shown[pair[0]]):
         if len(chosen) < limit:
             fill([(key, item)])
@@ -717,7 +822,7 @@ def described(item):
 def remember_shown(chosen):
     now = time.time()
     with connect() as db:
-        db.execute("DELETE FROM wave_shown WHERE shown<?", (now - SHOWN_DAYS * 86400,))
+        db.execute("DELETE FROM wave_shown WHERE shown<?", (now - FREE_DAYS * 86400,))
         db.executemany("INSERT INTO wave_shown(key,shown) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET shown=excluded.shown",
                        [(key, now) for key, _ in chosen])
 
@@ -732,7 +837,7 @@ def stream(tasks, keys, shown, level, limit, send, job, before=(), quick=0):
 
     def fresh():
         taken = {key for key, _ in chosen}
-        return {key: item for key, item in rank(results, level).items() if key not in keys and key not in taken}
+        return candidates(results, level, job, keys, taken)
 
     def give(pairs):
         chosen.extend(pairs)
@@ -746,14 +851,14 @@ def stream(tasks, keys, shown, level, limit, send, job, before=(), quick=0):
             count = min(share, limit - len(chosen), len(before) + quick - len(chosen))
             if count > 0:
                 mine = {key: item for key, item in fresh().items() if seed in item["seeds"] and key not in shown}
-                if not give(select(mine, {}, count, [item for _, item in chosen])):
+                if not give(select(mine, {}, count, [item for _, item in chosen], job.familiar_limit, False)):
                     return chosen, len(chosen) + len(fresh()), late
     except LateAnswers:
         late = True
     left = fresh()
     total = len(chosen) + len(left)
     if len(chosen) < limit:
-        give(select(left, shown, limit - len(chosen), [item for _, item in chosen]))
+        give(select(left, shown, limit - len(chosen), [item for _, item in chosen], job.familiar_limit, job.lift))
     return chosen, total, late
 
 
@@ -794,7 +899,7 @@ def mix(tasks, keys, shown, shares, level, limit, send, job, before=(), quick=0)
 
     def fresh():
         taken = {key for key, _ in chosen}
-        return {key: item for key, item in rank(results, level).items() if key not in keys and key not in taken}
+        return candidates(results, level, job, keys, taken)
 
     def ready():
         return {key: item for key, item in fresh().items() if key not in shown}
@@ -811,6 +916,7 @@ def mix(tasks, keys, shown, shares, level, limit, send, job, before=(), quick=0)
                 counts[name] = counts.get(name, 0) + 1
         for _, item in chosen:
             count(item)
+        familiar = sum(bool(item.get("familiar")) for _, item in chosen)
         while len(chosen) < limit:
             wanted = quotas()
             short = [source for source in shares if source not in dry and given[source] < wanted[source]]
@@ -818,13 +924,15 @@ def mix(tasks, keys, shown, shares, level, limit, send, job, before=(), quick=0)
                 break
             source = min(short, key=lambda name: given[name] / shares[name])
             key = min((key for key, item in found.items()
-                       if source in item["sources"] and per_artist.get(norm(item["artist"]), 0) < PER_ARTIST),
+                       if source in item["sources"] and per_artist.get(norm(item["artist"]), 0) < PER_ARTIST
+                       and not (item["familiar"] and familiar >= job.familiar_limit)),
                       key=lambda key: (used.get(found[key]["seeds"][0], 0), -found[key]["score"]), default=None)
             if key is None:
                 dry.add(source)
                 continue
             pair = key, found.pop(key)
             count(pair[1])
+            familiar += pair[1]["familiar"]
             given[source] += 1
             chosen.append(pair)
             added.append(pair)
@@ -847,14 +955,14 @@ def mix(tasks, keys, shown, shares, level, limit, send, job, before=(), quick=0)
             # Равная доля от каждой точки, о которой источник ещё не ответил: так список разнообразнее.
             share = min(need, -(-need // (waiting[source] + 1)))
             pairs = select({key: item for key, item in ready().items() if source in item["sources"] and seed in item["seeds"]},
-                           {}, share, [item for _, item in chosen])
+                           {}, share, [item for _, item in chosen], job.familiar_limit, False)
             given[source] += len(pairs)
             chosen.extend(pairs)
             if not give(pairs):
                 return chosen, len(chosen) + len(fresh()), late
     if give(settle()) and len(chosen) < limit:
         # Свежего не хватило: добираем показанное раньше.
-        pairs = select(fresh(), shown, limit - len(chosen), [item for _, item in chosen])
+        pairs = select(fresh(), shown, limit - len(chosen), [item for _, item in chosen], job.familiar_limit, job.lift)
         for _, item in pairs:
             given[item["sources"][0]] += 1
         chosen.extend(pairs)
@@ -904,13 +1012,15 @@ def any_run():
 
 
 def start(limit=25, level="known", source="auto", download=True, job_id=None, shares=None, about=None, recent=None,
-          quick=QUICK):
+          quick=QUICK, fresh=False):
     """Подбирать в фоне и сразу отправлять найденное в очередь. Вернуть (номер, новый ли это подбор).
 
     Повторная команда во время подбора не запускает второй: плеер может прислать её несколько раз.
     Волна о другом треке или исполнителе заменяет ту, что ещё подбирается.
     recent — это продолжение волны job_id о about, а в нём прослушанные из неё треки. Ни одну волну оно не заменяет,
     а новый заказ прекращает его, даже если он о том же.
+    fresh — начать «Мою волну» заново: прежние треки уходят из плейлиста, когда готовы первые новые.
+    Волна по запросу начинается заново с каждым заказом.
     quick — сколько первых треков взять из первых ответов; 0 — музыка ещё играет, и можно дождаться всех.
     """
     options, about = checked(limit, level, source, shares), checked_about(about)
@@ -919,9 +1029,9 @@ def start(limit=25, level="known", source="auto", download=True, job_id=None, sh
     drop_stuck(playlist_id)
     with running_lock:
         before = running.get(playlist_id)
-        if before and (recent is not None or before["about"] == about and not before["refill"]):
+        if before and (recent is not None or before["about"] == about and not before["refill"] and before.get("fresh", False) >= fresh):
             return before["key"], False
-        running[playlist_id] = {"key": key, "about": about, "refill": recent is not None, "at": time.monotonic()}
+        running[playlist_id] = {"key": key, "about": about, "refill": recent is not None, "fresh": fresh, "at": time.monotonic()}
     try:
         with state.lock:
             epoch = state.stop_epoch
@@ -929,7 +1039,7 @@ def start(limit=25, level="known", source="auto", download=True, job_id=None, sh
             portions.begin(key)
         else:
             portions.reopen(key)
-        threading.Thread(target=run, args=(key, start_job(key, about), options, download, epoch, about, recent, quick), daemon=True).start()
+        threading.Thread(target=run, args=(key, start_job(key, about), options, download, epoch, about, recent, quick, fresh), daemon=True).start()
     except Exception:
         finish_run(playlist_id, key)
         raise
@@ -942,7 +1052,7 @@ def finish_run(playlist_id, key):
             del running[playlist_id]
 
 
-def run(key, job, options, download, epoch, about=None, recent=None, quick=QUICK):
+def run(key, job, options, download, epoch, about=None, recent=None, quick=QUICK, fresh=False):
     batch, (playlist_id, title) = (str(uuid.uuid4()), time.time()), playlist_of(about)
 
     def send(items):
@@ -958,9 +1068,12 @@ def run(key, job, options, download, epoch, about=None, recent=None, quick=QUICK
             items = [described(item) for item in items]
             if about:
                 playlists.start_request(key, batch[1], about)
+            elif fresh:
+                playlists.start_over(key, batch[1])
             name = playlists.unique_playlist_name(title, playlist_id)
             # Плейлист хранит весь текущий список, поэтому каждый раз записывается вместе с уже переданным.
             stored = playlists.store_recommendation_playlist([*job.items, *items], playlist_id, name, "wave")
+            playlists.order_again(stored[-len(items):])
             playlists.queue_recommendations(stored[-len(items):], download=download, batch=batch)
             portions.add(key, stored[-len(items):])
         with job.lock:
@@ -1001,7 +1114,7 @@ def own_part(artist, source, shares, level, limit, keys, shown, job):
     else:
         return [], [(artist, "")]
     job.consider({name: songs})
-    found = {key: {**item, "own": True} for key, item in rank([((artist, ""), {name: songs})], level).items() if key not in keys}
+    found = {key: {**item, "own": True} for key, item in candidates([((artist, ""), {name: songs})], level, job, keys).items()}
     best = sorted(found.items(), key=lambda pair: (shown.get(pair[0], 0), -pair[1]["score"]))
     popular = songs[:10]
     return best[:max(1, limit // OWN_SHARE)], [(artist, item["title"]) for item in random.sample(popular, min(5, len(popular)))]
@@ -1088,9 +1201,9 @@ def recommend(limit=25, level="known", source="auto", shares=None, job_id=None, 
             down.pop(source, None)
     if about:
         job.note(f"Волна по {about_text(about)}")
-    keys, shown = excluded_keys(history)
+    job.memory, job.familiar_limit = remember(history), max(1, limit // FAMILIAR)
+    keys, shown = job.memory.banned, job.memory.early
     keys |= known
-    job.excluded, job.shown = keys, shown
     if kind == "artist":
         job.begin("Ищу песни исполнителя")
         own, seeds = own_part(about["artist"], source, shares, level, goal, keys, shown, job)
@@ -1122,9 +1235,9 @@ def recommend(limit=25, level="known", source="auto", shares=None, job_id=None, 
             for _, found in results:
                 job.consider(found)
             taken = {key for key, _ in before}
-            merged = {key: item for key, item in rank(results, level).items() if key not in keys and key not in taken}
+            merged = candidates(results, level, job, keys, taken)
             total = len(before) + len(merged)
-            chosen = [*before, *select(merged, shown, count - len(before), [item for _, item in before])]
+            chosen = [*before, *select(merged, shown, count - len(before), [item for _, item in before], job.familiar_limit, job.lift)]
         late = late or bool(slow)
         return chosen
 
@@ -1134,7 +1247,9 @@ def recommend(limit=25, level="known", source="auto", shares=None, job_id=None, 
             # В волне по треку им оставлена половина списка, по исполнителю — только недобор.
             # При пополнении прослушанные треки уже дают разнообразие, и от исходного берётся только близкое.
             near = (limit + 1) // 2 if kind == "track" else goal
+            job.lift = False
             chosen = ask_about(seeds, near, keys | set(shown), {}, own) if len(own) < near else own
+            job.lift = True
             if len(chosen) < goal and not weave.stopped:
                 further = neighbours(job, chosen[len(own):], about["artist"])
                 if further:

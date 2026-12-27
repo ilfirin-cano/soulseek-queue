@@ -216,7 +216,7 @@ def test_heard_and_skipped_leave_after_a_break_only(plays, orders, fill, base):
     assert listed(base) == [str(n) for n in range(6, 20)]
     assert (base / "playlists/Моя волна/0.mp3").is_file()
     # Убранное «Волна» по-прежнему считает уже имевшимся.
-    assert wave.track_key("Группа 0", "Песня") in wave.excluded_keys([])[0]
+    assert wave.track_key("Группа 0", "Песня") in wave.remember([]).banned
 
 
 def test_shuffled_listening_keeps_unheard(plays, orders, fill, base):
@@ -249,6 +249,69 @@ def test_downloaded_again_track_is_new(plays, orders, fill, base, add_track):
     playlists.append_navidrome_playlist_entry(get_track("again"), "Моя волна/0.mp3")
     autofill.check()
     assert listed(base) == ["1", "0"]
+
+
+def test_player_starts_my_wave_over(client, plays, fill, base, add_track, monkeypatch, slskd):
+    from soulqueue import wave_sources as sources
+    headers = {"X-API-Key": client.post("/api/access-key").json["key"]}
+    fill(3)
+    add_track("old", title="Старая - Песня", playlist_id="my_wave", recommendation_id="r", status="downloading")
+    add_track("waiting", title="Ждущая - Песня", playlist_id="my_wave", status="queued")
+    release = threading.Event()
+
+    def similar(source, artist, title, pick):
+        release.wait(10)
+        return [{"artist": f"Новая {n}", "title": "Песня", "popularity": None, "url": ""} for n in range(4)]
+    monkeypatch.setattr(sources, "similar", similar)
+    monkeypatch.setattr(wave, "navidrome_history", lambda: [])
+    order = lambda **body: client.post("/api/v1/wave", json={"source": "yandex", **body}, headers=headers).json  # noqa: E731
+    refill = order()
+    first = order(fresh=True, request="один", limit=4)
+    assert first["started"] and first["id"] != refill["id"]
+    assert order(fresh=True, request="один", limit=4)["id"] == first["id"]
+    assert order(fresh=True)["id"] == first["id"] and order()["id"] == first["id"]
+    assert listed(base) == ["0", "1", "2"]  # Пока новых треков нет, прежние на месте.
+    state = client.get("/api/v1/wave/mine", headers=headers).json
+    assert state["picking"] and state["portion"] == first["id"] and state["pending"] == []
+    release.set()
+    for _ in range(300):
+        if not wave.current_run():
+            break
+        threading.Event().wait(.01)
+    assert listed(base) == []
+    assert get_track("waiting") is None and get_track("old")
+    state = client.get("/api/v1/wave/mine", headers=headers).json
+    assert {item["artist"] for item in state["pending"]} == {f"Новая {n}" for n in range(4)} and not state["picking"]
+    # Докачавшийся трек прежней волны в новую не попадает, и вторую порцию автопополнение не заказывает.
+    playlists.append_navidrome_playlist_entry(get_track("old"), "Моя волна/0.mp3")
+    assert listed(base) == [] and time.time() < autofill.next_order_at()
+
+
+def test_my_wave_tells_when_tracks_became_new(client, plays, fill, monkeypatch):
+    headers = {"X-API-Key": client.post("/api/access-key").json["key"]}
+    fill(2)
+    with connect() as conn:
+        conn.execute("UPDATE playlist_entries SET fresh_from=50 WHERE position=2")
+        conn.executemany("INSERT INTO wave_portion_items(portion_id,artist,title,source,path,navidrome_id) VALUES('p','А','Б','',?,?)",
+                         [("Моя волна/0.mp3", "ноль"), ("Моя волна/1.mp3", "один")])
+    assert client.get("/api/v1/wave/mine", headers=headers).json["tracks"] == [
+        {"navidrome_id": "ноль", "added": 1}, {"navidrome_id": "один", "added": 50}]
+
+
+def test_rarity_is_kept_per_wave(client, plays, orders, fill):
+    headers = {"X-API-Key": client.post("/api/access-key").json["key"]}
+    levels = lambda: {item["kind"]: item["level"] for item in client.get("/api/v1/waves", headers=headers).json["waves"]}  # noqa: E731
+    assert levels() == {"wave": "known", "starred": "known", "track": "known", "artist": "known"}
+    assert client.put("/api/v1/waves/wave", json={"level": "rare"}, headers=headers).json["level"] == "rare"
+    assert client.put("/api/v1/waves/track", json={"level": "mixed"}, headers=headers).status_code == 200
+    assert client.put("/api/v1/waves/other", json={"level": "mixed"}, headers=headers).status_code == 400
+    assert client.put("/api/v1/waves/wave", json={"level": "x"}, headers=headers).status_code == 400
+    assert levels() == {"wave": "rare", "starred": "known", "track": "mixed", "artist": "known"}
+    fill(1)
+    autofill.check()
+    client.post("/api/v1/wave", json={"about": {"kind": "track", "artist": "Кино", "title": "Ночь"}}, headers=headers)
+    client.post("/api/v1/wave", json={"level": "known"}, headers=headers)
+    assert [args[1] for args in orders] == ["rare", "mixed", "known"]
 
 
 def test_player_gets_autofill_portion_and_requests_are_logged(client, plays, orders, fill, add_track):

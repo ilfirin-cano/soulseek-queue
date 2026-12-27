@@ -92,7 +92,7 @@ def test_single_failure_does_not_disable_source(client, answers):
 
 def test_known_heard_and_shown_tracks_are_skipped(client, answers, add_track):
     add_track(title="Louna - Мама")
-    client.post("/api/wave/history", json={"text": "Кипелов - Я свободен"})
+    client.post("/api/wave/history", json={"text": json.dumps([{"artist": "Кипелов", "track": "Я свободен", "listened_at": time.time() - 60}])})
     answers["yandex"] = [song("Louna", "Мама"), song("Кипелов", "Я свободен"),
                          *[song(f"Группа {n}", "Песня") for n in range(8)]]
     first = {item["artist"] for item in ask(client, limit=4).get_json()["items"]}
@@ -100,6 +100,70 @@ def test_known_heard_and_shown_tracks_are_skipped(client, answers, add_track):
     assert len(first | second) == 8 and not {"Louna", "Кипелов"} & (first | second)
     # Свежее кончилось: повторяется показанное, но не прослушанное.
     assert len(ask(client, limit=20).get_json()["items"]) == 8
+
+
+def remembered(base_day, sql, *values):
+    with connect() as db:
+        db.execute("INSERT OR IGNORE INTO recommendation_playlists VALUES('my_wave','Моя волна','wave',1)")
+        db.execute(sql, values)
+    memory, key = wave.remember([]), sources.track_key("Louna", "Мама")
+    return ("banned" if key in memory.banned else "early" if key in memory.early else "back"), memory.weights.get(key, 1)
+
+
+@pytest.mark.parametrize("column,days,expected", [
+    ("heard_at", .5, "banned"), ("heard_at", 4, "early"), ("heard_at", 6, "back"), ("heard_at", 15, "free"),
+    ("skipped_at", 6, "early"), ("skipped_at", 8, "back"), ("removed_at", 2, "early"), ("removed_at", 4, "back")])
+def test_tracks_return_after_a_while(client, column, days, expected):
+    at = time.time() - days * 86400
+    state, weight = remembered(at, f"""INSERT INTO playlist_entries(playlist_id,position,path,title,created,{column})
+        VALUES('my_wave',1,'a','Louna - Мама',1,?)""", at)
+    if column != "removed_at" and days < 14:
+        # Пока трек в плейлисте, он не предлагается вовсе.
+        assert state == "banned"
+        state, weight = remembered(at, "UPDATE playlist_entries SET removed_at=?", at)
+    assert state == ("back" if expected == "free" else expected) or column == "heard_at" and days == 15
+    if expected == "back":
+        assert wave.RETURN_WEIGHT <= weight < .5
+
+
+def test_missing_track_returns_sooner_than_heard(client, add_track):
+    key = sources.track_key("Louna", "Мама")
+    for days, kind in ((2, "early"), (4, "weights")):
+        add_track(f"t{days}", title="Louna - Мама", status="not_found", updated=time.time() - days * 86400, created=time.time() - 9 * 86400)
+        memory = wave.remember([])
+        assert key in getattr(memory, kind) and key not in memory.banned
+        with connect() as db:
+            db.execute("DELETE FROM tracks")
+    add_track("now", title="Louna - Мама", status="searching", created=1)
+    assert key in wave.remember([]).banned
+
+
+def test_heard_tracks_take_at_most_a_third(client, answers):
+    month = time.time() - 30 * 86400
+    client.post("/api/wave/history", json={"text": json.dumps(
+        [{"artist": f"Знакомый {n}", "track": "Песня", "listened_at": month} for n in range(20)])})
+    old, new = [song(f"Знакомый {n}", "Песня") for n in range(20)], [song(f"Новый {n}", "Песня") for n in range(20)]
+    for source in ("yandex", "all"):
+        for name in sources.NAMES:
+            answers[name] = old + new
+        client.post("/api/wave/forget")
+        found = [item["artist"] for item in ask(client, limit=15, source=source).json["items"]]
+        assert len(found) == 15 and sum(name.startswith("Знакомый") for name in found) <= 5
+        # Когда новых не хватает, знакомых может быть больше.
+        for name in sources.NAMES:
+            answers[name] = old + new[:2]
+        client.post("/api/wave/forget")
+        assert len(ask(client, limit=15, source=source).json["items"]) == 15
+
+
+def test_returned_track_is_ordered_again(client, answers, add_track):
+    client.put("/api/wave/config", json={"artists": ["Ария"]})
+    answers["yandex"] = [song("Louna", "Мама")]
+    finished(client, client.post("/api/wave/start", json={"source": "yandex"}).json["job"])
+    with connect() as db:
+        db.execute("UPDATE tracks SET status='not_found',updated=?", (time.time() - 4 * 86400,))
+    finished(client, client.post("/api/wave/start", json={"source": "yandex"}).json["job"])
+    assert sorted(row["status"] for row in client.get("/api/tracks").json) == ["not_found", "queued"]
 
 
 def test_no_more_than_two_songs_per_artist(client, answers):
@@ -189,7 +253,7 @@ def test_first_tracks_come_early_and_rest_after_all_answers(client, monkeypatch)
     job = client.post("/api/wave/start", json={"limit": 15, "source": "deezer"}).json["job"]
     try:
         assert len(queued(client, wave.QUICK)) == wave.QUICK
-        time.sleep(.1)
+        threading.Event().wait(.1)
         assert len(client.get("/api/tracks").json) == wave.QUICK
     finally:
         release.set()
@@ -209,7 +273,7 @@ def test_refill_waits_for_all_answers(client, monkeypatch):
         return [song(f"{artist} {n}", "Песня") for n in range(5)]
     monkeypatch.setattr(sources, "similar", similar)
     job, _ = wave.start(6, "known", "deezer", quick=0)
-    time.sleep(.2)
+    threading.Event().wait(.2)
     assert client.get("/api/tracks").json == []
     release.set()
     assert len(finished(client, job)["items"]) == 6
@@ -509,7 +573,7 @@ def test_file_finished_after_forget_stays_forgotten(client, add_track):
         db.execute("INSERT INTO recommendation_playlists VALUES('p','П','c',1)")
         db.execute("INSERT INTO playlist_entries(playlist_id,position,path,title,track_id,created) VALUES('p',1,'a','Louna - Мама','t',?)",
                    (time.time() + 9,))
-    assert wave.excluded_keys([])[0] == set()
+    assert wave.remember([]).banned == set()
 
 
 def test_requests_do_not_share_cookies(client):

@@ -84,7 +84,8 @@ def init_db():
         # Прослушанное не удаляется, а помечается: по записям «Волна» знает, что трек уже был, а плейлист
         # без единой записи собрался бы заново из файлов папки. fresh_from — с какого времени трек снова новый.
         existing = {row["name"] for row in db.execute("PRAGMA table_info(playlist_entries)")}
-        for name, definition in (("heard_at", "REAL"), ("removed_at", "REAL"), ("fresh_from", "REAL NOT NULL DEFAULT 0")):
+        for name, definition in (("heard_at", "REAL"), ("removed_at", "REAL"), ("fresh_from", "REAL NOT NULL DEFAULT 0"),
+                                 ("skipped_at", "REAL")):
             if name not in existing:
                 db.execute(f"ALTER TABLE playlist_entries ADD COLUMN {name} {definition}")
         # Рекомендация не должна ссылаться на удалённую запись очереди: иначе её нельзя добавить снова.

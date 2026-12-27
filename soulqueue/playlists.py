@@ -11,7 +11,7 @@ import uuid
 
 from . import navidrome, state
 from .config import (AUDIO_EXTS, DOWNLOAD_DESTINATION_PATH, NAVIDROME_MUSIC_PATH, NAVIDROME_PLAYLIST_PATH,
-                     RECENT_PLAYLIST_ID, RECENT_PLAYLIST_NAME, REQUEST_PLAYLIST_ID, STATUS_GROUPS, sql_list)
+                     RECENT_PLAYLIST_ID, RECENT_PLAYLIST_NAME, REQUEST_PLAYLIST_ID, STATUS_GROUPS, WAVE_PLAYLIST_ID, sql_list)
 from .db import connect, save_settings, settings
 
 log = logging.getLogger("soulqueue")
@@ -87,6 +87,12 @@ def store_recommendation_playlist(items, playlist_id, name, category):
         else:
             db.execute("DELETE FROM recommendation_items WHERE playlist_id=?", (playlist_id,))
     return [dict(item, id=recommendation_item_id(item, playlist_id)) for item in items]
+
+
+def order_again(items):
+    """Забыть прежнюю загрузку этих рекомендаций: вернувшийся в волну трек ищется и скачивается заново."""
+    with connect() as db:
+        db.executemany("UPDATE recommendation_items SET track_id=NULL,local_path=NULL WHERE id=?", [(item["id"],) for item in items])
 
 
 def store_recent_recommendations(items):
@@ -170,6 +176,11 @@ def _playlist_entries(playlist_id):
             item["available"] = True
             entries.append(item)
     return entries
+
+
+def added_at(entry):
+    """Когда трек стал новым для плейлиста: более ранние прослушивания к нему не относятся."""
+    return max(entry["created"], entry["fresh_from"] or 0)
 
 
 def safe_playlist_folder(name):
@@ -275,11 +286,13 @@ def sync_navidrome_playlist():
         navidrome.request_scan()
 
 
-def hide_entries(ids):
-    """Убрать записи из плейлиста, не забывая о них. Файлы остаются."""
+def hide_entries(ids, skipped=()):
+    """Убрать записи из плейлиста, не забывая о них. skipped — те из них, что пролистали. Файлы остаются."""
+    now = time.time()
     with playlist_sync_lock:
         with connect() as db:
-            db.executemany("UPDATE playlist_entries SET removed_at=? WHERE id=?", [(time.time(), entry) for entry in ids])
+            db.executemany("UPDATE playlist_entries SET removed_at=?,skipped_at=? WHERE id=?",
+                           [(now, now if entry in skipped else None, entry) for entry in ids])
     sync_navidrome_playlist()
 
 
@@ -290,14 +303,33 @@ def start_request(run, at, about=None):
     """
     if run and settings()["wave_request_run"] == run:
         return
-    entries = _playlist_entries(REQUEST_PLAYLIST_ID)
     # Прослушанное до начала волны к ней не относится, поэтому отсчёт идёт с at.
     save_settings({"wave_request_run": run or uuid.uuid4().hex, "wave_request_from": at,
                    "wave_request_last_heard": at})
     remember_request(about)
+    _release(REQUEST_PLAYLIST_ID, at)
+
+
+def start_over(run, at):
+    """То же для «Моей волны», когда плеер просит начать её заново."""
+    if settings()["wave_run"] == run:
+        return
+    save_settings({"wave_run": run, "wave_from": at})
+    _release(WAVE_PLAYLIST_ID, at)
+
+
+def begun_at(playlist_id):
+    """С какого времени идёт нынешняя волна плейлиста: треки, заказанные раньше, в него уже не попадают."""
+    key = {REQUEST_PLAYLIST_ID: "wave_request_from", WAVE_PLAYLIST_ID: "wave_from"}.get(playlist_id)
+    return float(settings()[key]) if key else 0
+
+
+def _release(playlist_id, at):
+    """Убрать из плейлиста всё прежнее, а из очереди — то, что ещё не начали искать."""
+    entries = _playlist_entries(playlist_id)
     waiting = sql_list(status for status in STATUS_GROUPS["waiting"] if status != "claimed")
     with state.lock, connect() as db:
-        db.execute(f"DELETE FROM tracks WHERE playlist_id=? AND created<? AND status IN {waiting}", (REQUEST_PLAYLIST_ID, at))
+        db.execute(f"DELETE FROM tracks WHERE playlist_id=? AND created<? AND status IN {waiting}", (playlist_id, at))
     if entries:
         hide_entries([entry["id"] for entry in entries])
 
@@ -350,7 +382,7 @@ def append_navidrome_playlist_entry(track, local_path):
             candidate = (root / path).resolve()
             if not candidate.is_relative_to(root) or not candidate.is_file():
                 return False
-            if playlist_id == REQUEST_PLAYLIST_ID and track["created"] < float(settings()["wave_request_from"]):
+            if track["created"] < begun_at(playlist_id):
                 # Докачался трек прежней волны: запоминаем его, но в новую не добавляем.
                 with connect() as db:
                     db.execute("""INSERT OR IGNORE INTO playlist_entries(playlist_id,position,path,title,track_id,created,removed_at)
@@ -361,7 +393,7 @@ def append_navidrome_playlist_entry(track, local_path):
                 position = db.execute("SELECT COALESCE(MAX(position),0)+1 FROM playlist_entries WHERE playlist_id=?", (playlist_id,)).fetchone()[0]
                 if exists and exists["removed_at"] and exists["track_id"] != track["id"]:
                     # Убранный после прослушивания трек скачан заново: он снова новый и встаёт в конец.
-                    db.execute("""UPDATE playlist_entries SET position=?,title=?,track_id=?,created=?,fresh_from=?,heard_at=NULL,removed_at=NULL
+                    db.execute("""UPDATE playlist_entries SET position=?,title=?,track_id=?,created=?,fresh_from=?,heard_at=NULL,removed_at=NULL,skipped_at=NULL
                         WHERE playlist_id=? AND path=?""",
                                (position, track["title"], track["id"], time.time(), time.time(), playlist_id, normalized_path))
                 elif not exists:
