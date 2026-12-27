@@ -73,6 +73,9 @@ NAVIDROME_USERNAME = os.environ.get("NAVIDROME_USERNAME", "").strip()
 NAVIDROME_PASSWORD = os.environ.get("NAVIDROME_PASSWORD", "")
 SLSKD_DOWNLOADS_PATH = os.environ.get("SLSKD_DOWNLOADS_PATH", "").strip()
 DOWNLOAD_DESTINATION_PATH = os.environ.get("DOWNLOAD_DESTINATION_PATH", "").strip()
+# Отдельные треки, которые пользователь выбрал сам: папка и плейлист, новые сверху, без автоочистки.
+DOWNLOADS_PLAYLIST_ID = "downloads"
+DOWNLOADS_PLAYLIST_NAME = "Загрузки"
 RECENT_PLAYLIST_ID = "recent_tracks"
 RECENT_PLAYLIST_NAME = "Похожие на недавние прослушивания"
 # Перенос готового файла повторяется с растущей паузой, примерно в течение суток.

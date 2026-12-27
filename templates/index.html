@@ -17,7 +17,7 @@
         <span class="connection" id="connection-navidrome">Navidrome</span>
         <span class="connection" id="connection-search">Поиск</span>
       </div>
-      <span class="version-label">v0.0.29</span>
+      <span class="version-label">v0.0.30</span>
       <button class="icon-button" id="settings-open" aria-label="Настройки" aria-expanded="false" aria-controls="settings-panel" title="Настройки">⚙</button>
     </div>
   </header>
@@ -71,9 +71,6 @@
       <div class="lastfm-query-grid">
         <label>Волна<select id="wave-kind">
           <option value="">Моя волна</option>
-          <option value="track">По треку</option>
-          <option value="artist">По исполнителю</option>
-          <option value="starred">Похожее на избранное</option>
         </select></label>
         <label id="wave-artist-field" hidden>Исполнитель<input id="wave-artist" maxlength="300" autocomplete="off"></label>
         <label id="wave-title-field" hidden>Название трека<input id="wave-title" maxlength="300" autocomplete="off"></label>
@@ -108,7 +105,7 @@
         <button class="primary" id="wave-load">Подобрать треки</button>
         <button class="secondary" type="button" id="wave-start-find">Подобрать и найти</button>
         <button class="secondary" type="button" id="wave-start-download">Подобрать, найти и скачать</button>
-        <button class="secondary" type="button" id="wave-forget" title="Очередь, плейлисты и файлы не удаляются">Забыть показанное и имеющееся</button>
+        <button class="secondary" type="button" id="wave-exclusions">Исключения и повторы</button>
       </div>
     </form>
     <div class="card wave-autofill">
@@ -295,6 +292,16 @@
   <p id="wave-log-note"></p>
   <ol id="wave-log-lines"></ol>
   <button class="more-button" id="wave-log-more" type="button" hidden>Показать более ранние</button>
+</dialog>
+<dialog id="exclusions-dialog" class="wide" aria-labelledby="exclusions-title">
+  <div class="section-head"><h2 id="exclusions-title">Исключения и повторы</h2><div class="top-actions"><button class="secondary" id="exclusions-clear" type="button">Очистить</button><button class="icon-button" id="exclusions-close" aria-label="Закрыть">×</button></div></div>
+  <p id="exclusions-rules"></p>
+  <p>«Очистить» снова разрешает всё, кроме недавно прослушанного: его сервис видит в Navidrome и загруженной истории. Очередь, плейлисты и файлы не меняются.</p>
+  <p id="exclusions-problem" hidden></p>
+  <div id="exclusions-groups" role="group" aria-label="Причина"></div>
+  <input id="exclusions-search" type="search" placeholder="Исполнитель или название" aria-label="Поиск по исключениям" autocomplete="off">
+  <div id="exclusions-list"></div>
+  <button class="more-button" id="exclusions-more" type="button" hidden>Показать ещё</button>
 </dialog>
 <div id="toast" role="status"></div>
 <script src="/static/app.js"></script>

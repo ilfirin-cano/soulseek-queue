@@ -10,8 +10,9 @@ import time
 import uuid
 
 from . import navidrome, state
-from .config import (AUDIO_EXTS, DOWNLOAD_DESTINATION_PATH, NAVIDROME_MUSIC_PATH, NAVIDROME_PLAYLIST_PATH,
-                     RECENT_PLAYLIST_ID, RECENT_PLAYLIST_NAME, REQUEST_PLAYLIST_ID, STATUS_GROUPS, WAVE_PLAYLIST_ID, sql_list)
+from .config import (AUDIO_EXTS, DOWNLOAD_DESTINATION_PATH, DOWNLOADS_PLAYLIST_ID, DOWNLOADS_PLAYLIST_NAME,
+                     NAVIDROME_MUSIC_PATH, NAVIDROME_PLAYLIST_PATH, RECENT_PLAYLIST_ID, RECENT_PLAYLIST_NAME, REQUEST_PLAYLIST_ID,
+                     STATUS_GROUPS, WAVE_PLAYLIST_ID, sql_list)
 from .db import connect, save_settings, settings
 
 log = logging.getLogger("soulqueue")
@@ -167,7 +168,8 @@ def _playlist_entries(playlist_id):
     _seed_playlist_entries(playlist_id)
     root = pathlib.Path(DOWNLOAD_DESTINATION_PATH or NAVIDROME_MUSIC_PATH or ".").resolve()
     with connect() as db:
-        rows = db.execute("SELECT * FROM playlist_entries WHERE playlist_id=? AND removed_at IS NULL ORDER BY position,id", (playlist_id,)).fetchall()
+        order = "position DESC,id DESC" if playlist_id == DOWNLOADS_PLAYLIST_ID else "position,id"
+        rows = db.execute(f"SELECT * FROM playlist_entries WHERE playlist_id=? AND removed_at IS NULL ORDER BY {order}", (playlist_id,)).fetchall()
     entries = []
     for row in rows:
         candidate = (root / pathlib.PurePosixPath(row["path"])).resolve()
@@ -207,7 +209,8 @@ def _seed_playlist_entries_locked(playlist_id):
         if db.execute("SELECT 1 FROM playlist_entries WHERE playlist_id=? LIMIT 1", (playlist_id,)).fetchone():
             return
         ordered = []
-        if output.is_file():
+        # В «Загрузках» порядок обратный, и прежний M3U для них не нужен: файлы встают по времени.
+        if output.is_file() and playlist_id != DOWNLOADS_PLAYLIST_ID:
             try:
                 prior_lines = output.read_text(encoding="utf-8-sig").splitlines()
                 for index, line in enumerate(prior_lines):
@@ -224,6 +227,9 @@ def _seed_playlist_entries_locked(playlist_id):
                         ordered.append((value.replace("\\", "/"), title, None))
             except (OSError, UnicodeError):
                 ordered = []
+
+        def saved_at(path):
+            return (root / path).stat().st_mtime
         # Include older files that were not present in the previous M3U, in a stable order.
         folder = (root / folder_name).resolve()
         if folder.is_relative_to(root) and folder.is_dir():
@@ -238,10 +244,14 @@ def _seed_playlist_entries_locked(playlist_id):
                     relative = candidate.relative_to(root).as_posix()
                     if relative.casefold() not in known:
                         extra.append((relative, candidate.stem, None))
+            if playlist_id == DOWNLOADS_PLAYLIST_ID:
+                tracks = {row["local_path"]: row for row in db.execute("SELECT id,title,local_path FROM tracks WHERE local_path<>''")}
+                extra = [(path, tracks[path]["title"], tracks[path]["id"]) if path in tracks else (path, title, None) for path, title, _ in extra]
+                extra.sort(key=lambda entry: saved_at(entry[0]))
             ordered.extend(extra)
         for position, (path, title, track_id) in enumerate(ordered, start=1):
             db.execute("INSERT OR IGNORE INTO playlist_entries(playlist_id,position,path,title,track_id,created) VALUES(?,?,?,?,?,?)",
-                       (playlist_id, position, path, title, track_id, time.time()))
+                       (playlist_id, position, path, title, track_id, saved_at(path) if playlist_id == DOWNLOADS_PLAYLIST_ID else time.time()))
 
 
 def _playlist_m3u_content(playlist_id):
@@ -358,14 +368,26 @@ def request_heard(limit):
     return [tuple(part) for part in parts if len(part) == 2]
 
 
+def downloads_folder():
+    """Папка отдельных загрузок. Их плейлист появляется с первой из них и забирает то, что уже лежит в папке."""
+    with connect() as db:
+        playlist = db.execute("SELECT name FROM recommendation_playlists WHERE id=?", (DOWNLOADS_PLAYLIST_ID,)).fetchone()
+    if playlist:
+        return safe_playlist_folder(playlist["name"])
+    name = unique_playlist_name(DOWNLOADS_PLAYLIST_NAME, DOWNLOADS_PLAYLIST_ID)
+    with connect() as db:
+        db.execute("INSERT OR IGNORE INTO recommendation_playlists(id,name,category,updated) VALUES(?,?,?,?)",
+                   (DOWNLOADS_PLAYLIST_ID, name, DOWNLOADS_PLAYLIST_ID, time.time()))
+    _seed_playlist_entries(DOWNLOADS_PLAYLIST_ID)
+    return safe_playlist_folder(name)
+
+
 def append_navidrome_playlist_entry(track, local_path):
-    if not track["recommendation_id"]:
-        return False
     path = pathlib.PurePosixPath(local_path)
     normalized_path = path.as_posix()
     try:
         with playlist_sync_lock:
-            playlist_id = track["playlist_id"]
+            playlist_id = track["playlist_id"] or (None if track["recommendation_id"] else DOWNLOADS_PLAYLIST_ID)
             if not playlist_id:
                 with connect() as db:
                     row = db.execute("SELECT playlist_id FROM recommendation_items WHERE id=?", (track["recommendation_id"],)).fetchone()

@@ -485,7 +485,7 @@ def test_progress_tells_what_is_happening(client, monkeypatch):
 def test_upgrade_restores_first_wave(client):
     from soulqueue.db import init_db, settings
     with connect() as db:
-        db.execute("INSERT INTO wave_shown VALUES('x',1)")
+        db.execute("INSERT INTO wave_shown(key,shown) VALUES('x',1)")
         db.execute("PRAGMA user_version=2")
     init_db()
     with connect() as db:
@@ -871,3 +871,48 @@ def test_lost_connection_is_explained(client, monkeypatch, error, reason):
     result = ask(client, source="yandex").json
     assert reason in result["sources"][0]["error"]
     assert any("сбой соединения" in row["text"] for row in client.get("/api/wave/log").json["entries"])
+
+
+def test_exclusions_say_why_and_until_when(client, answers, add_track):
+    now = time.time()
+    add_track("a", title="Louna - Мама", status="not_found", created=now - 2 * 86400, updated=now - 2 * 86400)
+    add_track("b", title="Ария - Штиль", status="queued", created=now)
+    client.post("/api/wave/history", json={"text": json.dumps([
+        {"artist": "Кипелов", "track": "Я свободен", "listened_at": now - 9.5 * 86400},
+        {"artist": "Пилот", "track": "Сибирь", "listened_at": now - 20 * 86400}])})
+    answers["yandex"] = [song("Группа", "Показанная")]
+    ask(client, limit=1)
+    data = client.get("/api/wave/exclusions").get_json()
+    found = {item["artist"]: item for item in data["items"]}
+    assert {name: (item["reason"], item["limit"]) for name, item in found.items()} == {
+        "Louna": ("missing", "early"), "Ария": ("held", "banned"), "Кипелов": ("heard", "lowered"), "Группа": ("shown", "early")}
+    assert found["Кипелов"]["percent"] == 60 and found["Кипелов"]["back"] is None
+    assert found["Louna"]["back"] == pytest.approx(now + 86400, abs=5) and found["Louna"]["free"] == pytest.approx(now + 12 * 86400, abs=5)
+    assert found["Группа"]["title"] == "Показанная"
+    assert {group["id"]: group["count"] for group in data["groups"]} == {"held": 1, "shown": 1, "missing": 1, "unheard": 0, "heard": 1, "skipped": 0}
+    only = client.get("/api/wave/exclusions?q=СВОБОД").get_json()
+    assert [item["artist"] for item in only["items"]] == ["Кипелов"] and only["every"] == 4
+    client.post("/api/wave/forget")
+    # Прослушанное остаётся: оно известно из истории, а не из памяти сервиса.
+    assert [item["artist"] for item in client.get("/api/wave/exclusions").get_json()["items"]] == ["Кипелов"]
+
+
+def test_shown_before_names_were_stored(client):
+    with connect() as db:
+        db.execute("INSERT INTO wave_shown(key,shown) VALUES(?,?)", (sources.track_key("Louna", "Мама"), time.time()))
+    assert client.get("/api/wave/exclusions").get_json()["items"][0]["reason"] == "shown"
+
+
+def test_every_wave_is_described_in_one_table(client):
+    kinds = client.get("/api/wave/config").get_json()["kinds"]
+    assert [kind["kind"] for kind in kinds] == ["wave", "starred", "track", "artist"] == [item["kind"] for item in wave.catalog()]
+    assert {kind["kind"]: kind["asks"] for kind in kinds}["track"] == ["artist", "title"]
+
+
+def test_new_kind_needs_only_a_description(client, answers, monkeypatch):
+    kind = wave.Kind("night", "Ночная", "", "", "now", lambda ask: wave.Start([("Пилот", "Сибирь")]))
+    monkeypatch.setitem(wave.KINDS, "night", kind)
+    answers["yandex"] = [song("Группа", "Песня")]
+    result = ask(client, about={"kind": "night"}).get_json()
+    assert [item["artist"] for item in result["items"]] == ["Группа"] and result["seeds"] == ["Пилот — Сибирь"]
+    assert "night" in [item["kind"] for item in wave.catalog()]

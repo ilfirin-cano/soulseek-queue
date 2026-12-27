@@ -8,7 +8,7 @@ import threading
 import time
 
 from . import navidrome, state
-from .config import MAX_MOVE_ATTEMPTS, STATUS_GROUPS, WAVE_PLAYLISTS, sql_list
+from .config import DOWNLOADS_PLAYLIST_ID, MAX_MOVE_ATTEMPTS, STATUS_GROUPS, WAVE_PLAYLISTS, sql_list
 from .db import connect
 from .playlists import library_file
 
@@ -28,7 +28,8 @@ def begin(portion_id):
         db.execute("DELETE FROM wave_portion_items WHERE portion_id=?", (portion_id,))
         db.execute("INSERT OR REPLACE INTO wave_portions(id,created) VALUES(?,?)", (portion_id, time.time()))
         # Волну по запросу могут продолжить и спустя много порций «Моей волны», поэтому текущая не удаляется.
-        old = """(SELECT id FROM wave_portions WHERE id<>(SELECT value FROM settings WHERE key='wave_request_run')
+        # Список отдельных загрузок хранится так же и не удаляется никогда.
+        old = f"""(SELECT id FROM wave_portions WHERE id NOT IN ('{DOWNLOADS_PLAYLIST_ID}',(SELECT value FROM settings WHERE key='wave_request_run'))
             ORDER BY created DESC,rowid DESC LIMIT -1 OFFSET ?)"""
         db.execute(f"DELETE FROM wave_portion_items WHERE portion_id IN {old}", (KEEP,))
         db.execute(f"DELETE FROM wave_portions WHERE id IN {old}", (KEEP,))
@@ -60,6 +61,18 @@ def add(portion_id, items):
             db.execute("""INSERT INTO wave_portion_items(portion_id,artist,title,source,track_id,path,file_at)
                 VALUES(?,?,?,?,?,?,?)""", (portion_id, item["artist"], item["title"], item.get("source") or "",
                                            known["track_id"] if known else None, path, now if path else None))
+
+
+def add_track(portion_id, artist, title, track_id):
+    """Дописать один трек, у которого нет рекомендации. Порция при этом считается законченной: подбора в ней не бывает."""
+    now = time.time()
+    with connect() as db:
+        db.execute("INSERT OR IGNORE INTO wave_portions(id,created,finished) VALUES(?,?,?)", (portion_id, now, now))
+        # Трек мог скачаться раньше, чем эта строка записана: тогда триггер пути уже сработал.
+        known = db.execute("SELECT NULLIF(local_path,'') AS path FROM tracks WHERE id=?", (track_id,)).fetchone()
+        path = known["path"] if known else None
+        db.execute("INSERT INTO wave_portion_items(portion_id,artist,title,source,track_id,path,file_at) VALUES(?,?,?,'',?,?,?)",
+                   (portion_id, artist, title, track_id, path, now if path else None))
 
 
 def finish(portion_id, error=None):

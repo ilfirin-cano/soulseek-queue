@@ -626,6 +626,7 @@ $('#wave-autofill').onchange = event => {
 async function loadWaveConfig() {
   const config = await api('/api/wave/config');
   buildMix(config.sources, config.source_shares);
+  showWaveKinds(config.kinds);
   const field = $('#wave-artists'), saved = config.artists.join('\n');
   /* Несохранённые правки не затираем. */
   if (waveArtistsSaved === null || field.value === waveArtistsSaved) field.value = saved;
@@ -694,7 +695,7 @@ function resetWave() {
 let waveBusy = false;
 function setWaveBusy(busy) {
   waveBusy = busy;
-  for (const id of ['wave-load', 'wave-start-find', 'wave-start-download', 'wave-forget']) $(`#${id}`).disabled = busy;
+  for (const id of ['wave-load', 'wave-start-find', 'wave-start-download']) $(`#${id}`).disabled = busy;
 }
 let waveReportJob = null;
 function showWaveReport(result, job) {
@@ -792,21 +793,23 @@ $('#wave-log-clear').onclick = async () => {
     toast(error.message, true);
   }
 };
-const waveKindNotes = {
-  track: 'Половина списка — самое похожее на этот трек, остальное — похожее на лучшие находки.',
-  artist: 'Каждая четвёртая песня — самого исполнителя, остальные — похожие.',
-  starred: 'Отправные точки — любимые песни, альбомы и исполнители из Navidrome.',
-};
+/* Виды волн описаны на сервере: новый появится здесь сам. */
+let waveKinds = [];
+function showWaveKinds(kinds) {
+  if (waveKinds.length) return;
+  waveKinds = kinds.map(kind => kind.kind === 'wave' ? {...kind, kind: ''} : kind);
+  $('#wave-kind').innerHTML = waveKinds.map(({kind, title}) => `<option value="${esc(kind)}">${esc(title)}</option>`).join('');
+}
 $('#wave-kind').onchange = () => {
-  const kind = $('#wave-kind').value;
-  for (const [name, shown] of [['artist', kind === 'track' || kind === 'artist'], ['title', kind === 'track']]) {
+  const chosen = waveKinds.find(({kind}) => kind && kind === $('#wave-kind').value);
+  for (const name of ['artist', 'title']) {
+    const shown = Boolean(chosen?.asks.includes(name));
     $(`#wave-${name}-field`).hidden = !shown;
     $(`#wave-${name}`).required = shown;
   }
-  $('#wave-kind-note').hidden = !kind;
-  $('#wave-kind-note').textContent = kind ? `${waveKindNotes[kind]} Попадает в плейлист «Волна по запросу» и заменяет прежнюю такую волну; файлы остаются.` : '';
+  $('#wave-kind-note').hidden = !chosen;
+  $('#wave-kind-note').textContent = chosen ? `${chosen.note} Попадает в плейлист «Волна по запросу» и заменяет прежнюю такую волну; файлы остаются.` : '';
 };
-$('#wave-kind').onchange();
 function waveAbout() {
   const kind = $('#wave-kind').value;
   return kind ? {about: {kind, artist: $('#wave-artist').value, title: $('#wave-title').value}} : {};
@@ -899,10 +902,65 @@ $('#wave-form').onsubmit = event => {
     waveMessage('');
   });
 };
-$('#wave-forget').onclick = event => act(event.currentTarget, async () => {
-  const {shown, owned} = await api('/api/wave/forget', {method: 'POST'});
-  toast(`Забыто: показанных ${shown}, имеющихся ${owned}. Файлы и очередь на месте`);
+/* Исключения и повторы: что волна не предлагает или предлагает реже */
+const exclusionsDialog = $('#exclusions-dialog');
+let exclusionReason = '', exclusionItems = [], exclusionRequest = 0;
+const shortDate = at => new Date(at * 1000).toLocaleDateString('ru', {day: 'numeric', month: 'long'});
+function exclusionText({reason, limit, percent, back, free}) {
+  if (reason === 'held') return 'Не предлагается, пока лежит там';
+  if (!free) return `Оценка ${percent}%: когда слушали, неизвестно`;
+  const full = `полная оценка с ${shortDate(free)}`;
+  if (limit === 'lowered') return `Оценка ${percent}% · ${full}`;
+  return `${limit === 'banned' ? 'Первые сутки не предлагается' : 'Только если больше нечего предложить'} · вернётся ${shortDate(back)} · ${full}`;
+}
+async function loadExclusions(more = false) {
+  const current = ++exclusionRequest, offset = more ? exclusionItems.length : 0;
+  const query = new URLSearchParams({reason: exclusionReason, q: $('#exclusions-search').value, offset});
+  const data = await api(`/api/wave/exclusions?${query}`);
+  if (current !== exclusionRequest) return;
+  exclusionItems = more ? [...exclusionItems, ...data.items] : data.items;
+  const {free_days: free, lowest, familiar} = data.rules, titles = new Map(data.groups.map(group => [group.id, group.title]));
+  const waits = data.groups.filter(group => group.days).map(group => `${group.title.toLowerCase()} — ${plural(group.days, 'день', 'дня', 'дней')}`);
+  $('#exclusions-rules').textContent = `Через сколько трек возвращается: ${waits.join(', ')}. Сначала его оценка ${lowest}% от обычной, `
+    + `к ${free}-му дню — полная. Уже прослушанных в порции не больше 1/${familiar}, пока хватает других.`;
+  $('#exclusions-problem').hidden = !data.problem;
+  $('#exclusions-problem').textContent = data.problem ? `Прослушивания из Navidrome не показаны: ${data.problem}` : '';
+  $('#exclusions-groups').innerHTML = [{id: '', title: 'Все', count: data.every}, ...data.groups.filter(group => group.count)]
+    .map(({id, title, count}) => `<button type="button" data-reason="${id}" aria-pressed="${id === exclusionReason}">${esc(title)} <b>${count}</b></button>`).join('');
+  $('#exclusions-list').innerHTML = exclusionItems.map(item => `<div class="exclusion-row"><strong>${esc(`${item.artist} — ${item.title}`)}</strong>
+    <span class="badge">${esc(titles.get(item.reason))}</span><small>${esc(exclusionText(item))}</small></div>`).join('')
+    || '<p>Здесь пусто: ничего не исключено.</p>';
+  $('#exclusions-more').hidden = exclusionItems.length >= data.total;
+}
+$('#wave-exclusions').onclick = event => act(event.currentTarget, async () => {
+  exclusionReason = '';
+  $('#exclusions-search').value = '';
+  await loadExclusions();
+  exclusionsDialog.showModal();
+  exclusionsDialog.scrollTop = 0;
 });
+$('#exclusions-close').onclick = () => exclusionsDialog.close();
+$('#exclusions-more').onclick = event => act(event.currentTarget, () => loadExclusions(true));
+$('#exclusions-groups').onclick = event => {
+  const chip = event.target.closest('[data-reason]');
+  if (!chip) return;
+  exclusionReason = chip.dataset.reason;
+  act(null, loadExclusions);
+};
+let exclusionTimer;
+$('#exclusions-search').oninput = () => {
+  clearTimeout(exclusionTimer);
+  exclusionTimer = setTimeout(() => act(null, loadExclusions), 250);
+};
+$('#exclusions-clear').onclick = async () => {
+  if (!await ask({title: 'Очистить исключения?', text: 'Показанное, найденное и скачанное волна сможет предложить снова. Недавно прослушанное останется в списке. Очередь, плейлисты и файлы не изменятся.', ok: 'Очистить', danger: true})) return;
+  act($('#exclusions-clear'), async () => {
+    const {shown, owned} = await api('/api/wave/forget', {method: 'POST'});
+    exclusionReason = '';
+    await loadExclusions();
+    toast(`Забыто: показанных ${shown}, имеющихся ${owned}. Файлы и очередь на месте`);
+  });
+};
 const waveBoxes = () => [...document.querySelectorAll('#wave-results input')];
 const selectedWave = () => waveBoxes().filter(box => box.checked).map(box => wave[box.dataset.index]);
 function waveSelectionChanged() {

@@ -176,6 +176,12 @@ dialog::backdrop{background:#070a08cc}
 dialog p{margin-top:10px;color:var(--muted)}
 #confirm-field{display:block;margin-top:14px}
 .dialog-buttons{display:flex;justify-content:flex-end;gap:9px;margin-top:20px}
+#exclusions-groups{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0}
+#exclusions-groups button{padding:5px 12px;border:1px solid var(--line-strong);border-radius:20px;background:none;color:var(--text);font-size:13px;cursor:pointer}
+#exclusions-groups button[aria-pressed=true]{border-color:var(--green);color:var(--green)}
+#exclusions-problem{color:var(--red)}
+.exclusion-row{display:grid;grid-template-columns:1fr auto;gap:4px 12px;padding:10px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.exclusion-row small{grid-column:1/-1;color:var(--muted)}
 #files-list{margin-top:10px}
 #files-list .row{padding:12px 0;align-items:center}
 #toast{position:fixed;z-index:50;bottom:24px;left:50%;max-width:calc(100vw - 32px);padding:12px 18px;transform:translate(-50%,20px);opacity:0;border-radius:12px;background:#d7f6b3;color:#17220f;font-size:14px;font-weight:600;transition:.25s;pointer-events:none}

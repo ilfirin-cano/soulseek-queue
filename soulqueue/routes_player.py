@@ -7,7 +7,7 @@ import time
 
 from flask import Blueprint, jsonify, request
 
-from . import autofill, navidrome, portions, state, wave
+from . import autofill, catalog, navidrome, portions, singles, state, wave
 from .config import API_ACCESS_KEY
 from .db import save_settings, settings
 from .routes_queue import json_body
@@ -178,6 +178,42 @@ def portion(portion_id):
     note(portion_id, f"GET /api/v1/wave/{portion_id[:8]} → {'подбирается, ' if result['picking'] else ''}треков {len(result['items'])}, "
                      f"готово {result['ready']}, ещё в работе {waiting}")
     return jsonify(result)
+
+
+@bp.get("/search")
+def search():
+    """Найти песню или исполнителя в открытых каталогах, даже если их нет в библиотеке. Опечатки исправляют сами каталоги."""
+    query, kind = request.args.get("q", ""), request.args.get("kind", "track")
+    asked = f"GET /api/v1/search · {'исполнитель' if kind == 'artist' else 'песня'}: {query[:100]}"
+    try:
+        items, errors = catalog.find(query, kind)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    wave.log_event("api", f"{asked} → найдено {len(items)}{'. ' + '; '.join(errors) if errors else ''}"[:600])
+    if not items and len(errors) == len(catalog.CATALOGS):
+        return jsonify(error="Каталоги не ответили: " + "; ".join(errors)), 502
+    return jsonify(items=items, errors=errors)
+
+
+@bp.get("/downloads")
+def downloads():
+    """Отдельные треки, заказанные из поиска, и что с ними сейчас."""
+    result = singles.listing()
+    counts = [item["state"] for item in result["items"]]
+    note("downloads", f"GET /api/v1/downloads → готово {counts.count('ready')}, ещё в работе {sum(value in portions.PENDING for value in counts)}")
+    return jsonify(result)
+
+
+@bp.post("/downloads")
+def download():
+    """Найти в Soulseek и скачать один трек. Повторный запрос о том же треке второй загрузки не начинает."""
+    body = json_body()
+    try:
+        item, started = singles.order(body.get("artist"), body.get("title"))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    wave.log_event("api", f"POST /api/v1/downloads · {item['artist']} — {item['title']} → {'скачиваю' if started else 'уже есть'}"[:600])
+    return jsonify(item=item, started=started), 202
 
 
 @key_bp.get("/api/access-key")

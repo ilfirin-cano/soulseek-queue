@@ -17,7 +17,9 @@ def get_config():
                    navidrome_off=all(navidrome.connection()) and not navidrome.enabled(),
                    history_share=wave.history_share(), seeds=wave.SEEDS,
                    source_shares=wave.source_shares(), sources=list(wave.NAMES.items()),
-                   playlist_id=wave.PLAYLIST_ID, playlist_name=wave.PLAYLIST_NAME, running=wave.any_run(),
+                   playlist_id=wave.PLAYLIST_ID, playlist_name=wave.PLAYLIST_NAME,
+                   kinds=[{"kind": kind.id, "title": kind.title, "note": kind.note, "asks": kind.asks} for kind in wave.KINDS.values()],
+                   running=wave.any_run(),
                    autofill=autofill.summary())
 
 
@@ -58,6 +60,13 @@ def post_history():
 def delete_history():
     wave.clear_history()
     return jsonify(ok=True)
+
+
+@bp.get("/api/wave/exclusions")
+def exclusions():
+    """Какие треки сейчас не предлагаются или предлагаются реже, почему и до какого времени."""
+    return jsonify(wave.exclusions(request.args.get("reason", ""), request.args.get("q", ""),
+                                   max(0, request.args.get("offset", 0, type=int))))
 
 
 @bp.post("/api/wave/forget")

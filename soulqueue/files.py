@@ -9,7 +9,7 @@ import threading
 
 from .config import DOWNLOAD_DESTINATION_PATH, RECENT_PLAYLIST_NAME, SLSKD_DOWNLOADS_PATH
 from .db import connect, get_track, update_track
-from .playlists import append_navidrome_playlist_entry, safe_playlist_folder
+from .playlists import append_navidrome_playlist_entry, downloads_folder, safe_playlist_folder
 
 log = logging.getLogger("soulqueue")
 file_move_lock = threading.Lock()
@@ -96,12 +96,13 @@ def _move_completed_file_locked(track, transfer=None):
     if not remote_parts:
         return None
     destination_root = pathlib.Path(DOWNLOAD_DESTINATION_PATH).resolve()
-    folder_name = RECENT_PLAYLIST_NAME if track["recommendation_id"] else "Загрузки"
+    folder_name = RECENT_PLAYLIST_NAME if track["recommendation_id"] else None
     if track["playlist_id"]:
         with connect() as db:
             playlist = db.execute("SELECT name FROM recommendation_playlists WHERE id=?", (track["playlist_id"],)).fetchone()
         if playlist:
             folder_name = safe_playlist_folder(playlist["name"])
+    folder_name = folder_name or downloads_folder()
     relative = pathlib.PurePosixPath(folder_name, remote_parts[-1])
     destination = (destination_root / pathlib.Path(*relative.parts)).resolve()
     if not destination.is_relative_to(destination_root):
@@ -121,7 +122,7 @@ def _move_completed_file_locked(track, transfer=None):
         if track["recommendation_id"]:
             with connect() as db:
                 db.execute("UPDATE recommendation_items SET local_path=? WHERE track_id=?", (relative.as_posix(), track["id"]))
-            append_navidrome_playlist_entry(track, relative.as_posix())
+        append_navidrome_playlist_entry(track, relative.as_posix())
         return None
     try:
         if source != destination:

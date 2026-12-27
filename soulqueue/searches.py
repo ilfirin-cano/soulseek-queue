@@ -5,7 +5,7 @@ import time
 import uuid
 
 from . import state
-from .config import RUNNING_SEARCHES, REQUEST_PLAYLIST_ID, WAVE_PLAYLIST_ID, sql_list
+from .config import DOWNLOADS_PLAYLIST_ID, RUNNING_SEARCHES, REQUEST_PLAYLIST_ID, WAVE_PLAYLIST_ID, sql_list
 from .db import connect, get_track, settings, update_track
 from .downloads import candidate_fields, start_download
 from .matching import choose_file, confident_file, quick_options, rank_files
@@ -168,11 +168,13 @@ def claim_tracks():
                         WHERE retry_track.batch_id=retry.batch_id AND retry_track.pass=2
                           AND retry_track.status IN ('retry_wait','retry_queued','claimed','retrying'))""")
                 running = db.execute(f"SELECT COUNT(*) FROM tracks WHERE status IN {sql_list(RUNNING_SEARCHES)}").fetchone()[0]
-                # Волны идут раньше остальной очереди, запрошенная — раньше «Моей», а новая — раньше прежней.
-                ready = db.execute("""SELECT id,batch_id,pass,CASE playlist_id WHEN ? THEN 2 WHEN ? THEN 1 ELSE 0 END AS wave FROM tracks
+                # Трек, заказанный в поиске плеера, ждут прямо сейчас, поэтому он первый. Волны идут раньше остальной очереди,
+                # запрошенная — раньше «Моей», а новая — раньше прежней.
+                ready = db.execute("""SELECT id,batch_id,pass,CASE WHEN playlist_id=? THEN 2 WHEN playlist_id=? THEN 1
+                        WHEN id IN (SELECT track_id FROM wave_portion_items WHERE portion_id=?) THEN 3 ELSE 0 END AS wave FROM tracks
                     WHERE (status='queued' AND pass=1) OR (status='retry_queued' AND pass=2)
                     ORDER BY wave DESC, pass, CASE WHEN playlist_id IN (?,?) THEN -created ELSE created END, rowid
-                    LIMIT 40""", (REQUEST_PLAYLIST_ID, WAVE_PLAYLIST_ID, REQUEST_PLAYLIST_ID, WAVE_PLAYLIST_ID)).fetchall()
+                    LIMIT 40""", (REQUEST_PLAYLIST_ID, WAVE_PLAYLIST_ID, DOWNLOADS_PLAYLIST_ID, REQUEST_PLAYLIST_ID, WAVE_PLAYLIST_ID)).fetchall()
 
                 def first_tracks(batch_id):
                     return [row["id"] for row in db.execute(
