@@ -3,7 +3,7 @@ import time
 import pytest
 import requests
 
-from soulqueue import navidrome, portions, routes_player, wave
+from soulqueue import autofill, navidrome, portions, routes_player, wave
 from soulqueue.db import connect, init_db
 from soulqueue.playlists import store_recommendation_playlist, queue_recommendations
 
@@ -160,3 +160,16 @@ def test_restart_ends_interrupted_portion_and_old_ones_are_dropped(client, key, 
     for name in "bc":
         portions.begin(name)
     assert portions.payload("a") is None and portions.payload("b")
+
+
+def test_held_track_is_still_on_its_way(client, add_track):
+    """Найденный трек ждёт, пока докачаются первые: из списка он пропадать не должен."""
+    add_track("held", title="Кино - Ночь", status="found", download_enabled=1, playlist_id="my_wave")
+    add_track("only", title="Кино - Печаль", status="found", download_enabled=0, playlist_id="my_wave")
+    with connect() as db:
+        db.execute("INSERT INTO wave_portions(id,created,finished) VALUES('held',1,1)")
+        db.executemany("INSERT INTO wave_portion_items(portion_id,artist,title,source,track_id) VALUES('held','Кино',?,'',?)",
+                       [("Ночь", "held"), ("Печаль", "only")])
+    result = portions.payload("held")
+    assert [item["state"] for item in result["items"]] == ["waiting", "found"] and not result["done"]
+    assert [item["title"] for item in autofill.mine()["pending"]] == ["Ночь"]

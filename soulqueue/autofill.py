@@ -29,7 +29,8 @@ STRAGGLERS = 5
 SKIP_PLAYS = 4            # со стольких прослушиваний подряд по порядку плейлиста видно, что слушают не вперемешку
 FIRST_PLAYS, PLAYS = 1000, 100
 WAITING = tuple(status for status in STATUS_GROUPS["waiting"] if status != "staged")
-UNFINISHED = sql_list((*WAITING, *RUNNING_SEARCHES, *DOWNLOADING))
+# Найденный трек, которому разрешено скачиваться, тоже в работе: он ждёт, пока докачаются первые треки волны.
+UNFINISHED = f"(t.status IN {sql_list((*WAITING, *RUNNING_SEARCHES, *DOWNLOADING))} OR t.status='found' AND t.download_enabled=1)"
 
 RECENT = 20               # из стольких последних прослушанных выбираются отправные точки для волны по запросу
 
@@ -115,8 +116,8 @@ def stock(watched):
     passed = skipped(entries)
     ready = sum(not entry["heard_at"] for entry in entries) - len(passed)
     with connect() as db:
-        row = db.execute(f"""SELECT COUNT(*) AS every,COALESCE(SUM(created>?),0) AS fresh FROM tracks
-            WHERE playlist_id=? AND created>=? AND download_enabled=1 AND status IN {UNFINISHED}""",
+        row = db.execute(f"""SELECT COUNT(*) AS every,COALESCE(SUM(created>?),0) AS fresh FROM tracks t
+            WHERE playlist_id=? AND created>=? AND download_enabled=1 AND {UNFINISHED}""",
                          (time.time() - FRESH_SECONDS, watched.playlist_id, playlists.begun_at(watched.playlist_id))).fetchone()
     return entries, passed, ready, row["fresh"], row["every"]
 
@@ -278,7 +279,7 @@ def shared_portion():
         return MINE.id
     with connect() as db:
         left = db.execute(f"""SELECT COUNT(*) FROM wave_portion_items p JOIN tracks t ON t.id=p.track_id
-            WHERE p.portion_id=? AND t.status IN {UNFINISHED}""", (MINE.id,)).fetchone()[0]
+            WHERE p.portion_id=? AND {UNFINISHED}""", (MINE.id,)).fetchone()[0]
     return MINE.id if left > STRAGGLERS else None
 
 
@@ -296,7 +297,7 @@ def mine():
         # Порции автопополнения плеер не заказывал, поэтому незаконченные ищутся здесь.
         ids = [row[0] for row in db.execute(f"""SELECT p.portion_id FROM wave_portion_items p JOIN tracks t ON t.id=p.track_id
             WHERE t.playlist_id=? AND t.created>=? AND p.gone=0 AND p.navidrome_id IS NULL
-            AND (t.status IN {UNFINISHED} OR t.status='downloaded') GROUP BY p.portion_id ORDER BY MAX(p.id) DESC LIMIT 5""",
+            AND ({UNFINISHED} OR t.status='downloaded') GROUP BY p.portion_id ORDER BY MAX(p.id) DESC LIMIT 5""",
                                             (MINE.playlist_id, playlists.begun_at(MINE.playlist_id)))]
     run = wave.current_run()
     pending = [item for portion_id in reversed(ids) for item in portions.payload(portion_id)["items"] if item["state"] in portions.PENDING]

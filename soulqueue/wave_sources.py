@@ -10,6 +10,8 @@ import unicodedata
 
 import requests
 
+from . import lastfm
+
 TIMEOUT = 5
 CACHE_SECONDS = 24 * 3600
 CACHE_LIMIT = 4000
@@ -388,7 +390,36 @@ def youtube_similar(artist, title, pick):
     return result
 
 
+def lastfm_similar(artist, title, pick):
+    """Нужен ключ API, поэтому спрашивается только в точной волне. match — похожесть от 0 до 1."""
+    if not title:
+        return []
+
+    def load():
+        say(f"запрашиваю похожее на «{title}»")
+        try:
+            data = lastfm.lastfm_call("track.getSimilar", {"artist": artist, "track": title, "autocorrect": 1, "limit": 50})
+        except ValueError as exc:
+            if "(6)" in str(exc):   # Такой песни в Last.fm нет.
+                return []
+            raise SourceError(str(exc), refused=True) from exc
+        except requests.HTTPError as exc:
+            code = exc.response.status_code
+            raise SourceError(f"Last.fm отказал: HTTP {code}", refused=code in (401, 403, 429)) from exc
+        except requests.RequestException as exc:
+            raise SourceError(f"Last.fm: нет соединения ({broken_by(exc)})") from exc
+        return lastfm.lastfm_items(data, "similartracks", "track")
+    result = []
+    for item in cached(("lastfm", norm(artist), norm(title)), load) or []:
+        name, song = lastfm.lastfm_artist_name(item.get("artist")), item.get("name")
+        if wanted(name, song):
+            result.append({"artist": name, "title": clean_title(song), "popularity": None, "url": item.get("url") or "",
+                           "match": min(1, max(0, float(item.get("match") or 0)))})
+    return result
+
+
 NAMES = {"yandex": "Яндекс.Музыка", "deezer": "Deezer", "listenbrainz": "ListenBrainz", "youtube": "YouTube Music"}
+LABELS = {**NAMES, "lastfm": "Last.fm"}   # вместе с источником, который нельзя выбрать отдельно
 
 
 def own_songs(source, artist, count=50):

@@ -15,7 +15,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from . import navidrome, playlists, portions, state, wave_sources
 from .config import FINISHED, REQUEST_PLAYLIST_ID, STATUS_GROUPS, WAVE_PLAYLIST_ID, WAVE_PLAYLISTS
 from .db import connect, save_settings, settings
-from .wave_sources import NAMES, SourceError, norm, track_key
+from .wave_sources import LABELS, NAMES, SourceError, norm, track_key
 
 log = logging.getLogger("soulqueue")
 PLAYLIST_ID = WAVE_PLAYLIST_ID
@@ -35,6 +35,11 @@ HISTORY_SONGS = 500   # столько самых частых и столько
 ENOUGH = 8          # столько вариантов на одну отправную точку достаточно, чтобы не спрашивать запасные источники
 PER_ARTIST = 2
 FREQUENT_PLAYS = 3   # частой считается песня, прослушанная хотя бы столько раз
+# Точная волна
+LOVED_PLAYS = 6       # любимой считается отмеченная песня или прослушанная больше стольких раз
+EXACT_SEEDS = {"deezer": 10, "listenbrainz": 20}   # медленные источники спрашиваются не обо всех точках
+RANKED = ("listenbrainz", "youtube", "lastfm")     # у этих первые места в ответе означают большую близость
+UNRANKED_SCORE = .5   # оценка любого места у остальных
 QUICK = 5            # столько треков начатой волны берётся из первых ответов, остальные — после всех
 DEADLINE = 40
 RUN_SECONDS = 300     # подбор, который идёт дольше, считается зависшим и не мешает следующему
@@ -343,7 +348,7 @@ def checked_about(about):
         return None
     kind = KINDS.get(str(about.get("kind"))) if isinstance(about, dict) else None
     if not kind or kind.section == "main":
-        raise ValueError("Волна бывает по треку (track), исполнителю (artist) или избранному (starred).")
+        raise ValueError("Волна бывает точной (precise), по треку (track), исполнителю (artist) или избранному (starred).")
     given = {name: " ".join(str(about.get(name) or "").split())[:300] if name in kind.asks else "" for name in ("artist", "title")}
     for name, problem in (("artist", "Укажите исполнителя."), ("title", "Укажите название трека.")):
         if name in kind.asks and not norm(given[name]):
@@ -352,7 +357,8 @@ def checked_about(about):
 
 
 def about_text(about):
-    return f"«{label((about['artist'], about['title']))}»" if kind_of(about).asks else "избранному"
+    kind = kind_of(about)
+    return f"Волна по «{label((about['artist'], about['title']))}»" if kind.asks else f"Волна «{kind.title}»"
 
 
 def playlist_of(about):
@@ -375,17 +381,49 @@ def starred_seeds():
                 found.append((song.get("artist"), song.get("title")))
     except RuntimeError as exc:
         raise ValueError(f"Избранное прочитать не удалось: {exc}") from exc
+    seeds = by_turns(found)
+    if not seeds:
+        raise ValueError("В избранном Navidrome пока ничего нет. Отметьте любимые песни, альбомы или исполнителей.")
+    return seeds, {track_key(artist, title) for artist, title in songs if artist and title}
+
+
+def by_turns(found):
+    """До SEEDS случайных точек по кругу: сначала все исполнители по одному разу, потом вторые песни тех же."""
     lanes = {}
     for artist, title in random.sample(found, len(found)):
         if norm(artist):
             lanes.setdefault(norm(artist), {})[(artist, title or "")] = True
-    if not lanes:
-        raise ValueError("В избранном Navidrome пока ничего нет. Отметьте любимые песни, альбомы или исполнителей.")
-    # По кругу: сначала все исполнители по одному разу, потом вторые песни тех же.
     lanes, seeds = [list(lane) for lane in lanes.values()], []
     while any(lanes) and len(seeds) < SEEDS:
         seeds += [lane.pop() for lane in lanes if lane]
-    return seeds[:SEEDS], {track_key(artist, title) for artist, title in songs if artist and title}
+    return seeds[:SEEDS]
+
+
+def loved_songs(history):
+    """Любимые песни из Navidrome и прослушанные больше LOVED_PLAYS раз: {ключ: (исполнитель, название)}."""
+    problem, starred = None, []
+    if navidrome.configured():
+        try:
+            starred = (navidrome.navidrome_call("getStarred2", wait_seconds=8).get("starred2") or {}).get("song") or []
+        except RuntimeError as exc:
+            problem = exc
+    songs = [(song.get("artist"), song.get("title")) for song in starred]
+    songs += [(artist, title) for artist, title, plays, _ in history if plays > LOVED_PLAYS]
+    loved = {track_key(artist, title): (artist, title) for artist, title in songs if norm(artist) and norm(title)}
+    if not loved and problem:
+        raise ValueError(f"Избранное прочитать не удалось: {problem}")
+    if not loved:
+        raise ValueError(f"Точной волне нужны любимые песни: отметьте их в Navidrome или послушайте какие-нибудь больше {LOVED_PLAYS} раз.")
+    return loved
+
+
+def disliked_artists():
+    """Во сколько раз понизить оценку исполнителей, чьи песни из волн пролистывают чаще, чем слушают."""
+    balance = {}
+    for artist, _, kind, _ in _events([]):
+        if kind in ("skipped", "heard"):
+            balance[norm(artist)] = balance.get(norm(artist), 0) + (1 if kind == "skipped" else -1)
+    return {artist: max(.4, 1 - .2 * extra) for artist, extra in balance.items() if extra > 0}
 
 
 def label(seed):
@@ -417,7 +455,9 @@ class Job:
         # Для подбора с немедленным поиском: что уже передано в очередь и чем всё закончилось.
         self.items, self.done, self.error, self.result = [], False, None, None
         self.reserve_left = dict(RESERVE_SEEDS)
-        self.rows = {name: {"name": title, "asked": 0, "answered": 0, "tracks": 0, "error": None} for name, title in NAMES.items()}
+        self.rows = {name: {"name": title, "asked": 0, "answered": 0, "tracks": 0, "error": None} for name, title in LABELS.items()}
+        # Точная волна: оценка по близости, и во сколько раз она ниже у исполнителей, которых пролистывают.
+        self.exact, self.artist_weights = False, {}
 
     def seconds(self):
         return round(time.monotonic() - self.started, 1)
@@ -487,7 +527,7 @@ class Job:
         if until > time.time():
             return self.fail(source, seed, reason)
         started, key = time.monotonic(), (source, seed)
-        prefix = f"{NAMES[source]} · {label(seed)}: "
+        prefix = f"{LABELS[source]} · {label(seed)}: "
 
         def show(text):
             with self.lock:
@@ -510,7 +550,7 @@ class Job:
         except Exception as exc:
             # Неожиданный ответ об одной песне не должен отменять весь подбор.
             log.exception("Wave source %s failed", source)
-            return self.fail(source, seed, f"{NAMES[source]}: неожиданный ответ ({type(exc).__name__})")
+            return self.fail(source, seed, f"{LABELS[source]}: неожиданный ответ ({type(exc).__name__})")
         finally:
             wave_sources.current.report = None
             with self.lock:
@@ -538,7 +578,7 @@ class Job:
                 entry = merged.setdefault(track_key(item["artist"], item["title"]), {
                     "artist": item["artist"], "title": item["title"], "url": item["url"], "seeds": [], "sources": [], "place": place})
                 entry["place"] = min(entry["place"], place)
-                for name, value in (("seeds", label(seed)), ("sources", NAMES[source])):
+                for name, value in (("seeds", label(seed)), ("sources", LABELS[source])):
                     if value not in entry[name]:
                         entry[name].append(value)
         per_artist = {}
@@ -661,8 +701,18 @@ def collect(seed, source, report, pool):
     return found
 
 
-def rank(results, level):
-    """Объединить ответы: выше треки, которые советуют несколько источников или отправных точек."""
+def closeness(source, index, item):
+    """Насколько место в ответе говорит о близости: у Яндекса и Deezer порядок об этом не говорит."""
+    if source not in RANKED:
+        return UNRANKED_SCORE
+    return .4 + .6 * item["match"] if item.get("match") is not None else 1 / (1 + index / 10)
+
+
+def rank(results, level, exact=False):
+    """Объединить ответы: выше треки, которые советуют несколько источников или отправных точек.
+
+    При exact каждый следующий совет весит почти столько же, сколько первый, а известность едва заметна.
+    """
     popularity = {}
     for _, found in results:
         for source, items in found.items():
@@ -673,10 +723,11 @@ def rank(results, level):
     for seed, found in results:
         for source, items in found.items():
             for index, item in enumerate(items):
-                score = 1 / (1 + index / 10)
+                score = closeness(source, index, item) if exact else 1 / (1 + index / 10)
                 place = places[source].get(item["popularity"], .5)
                 if level != "mixed":
-                    score *= .3 + 1.4 * (place if level == "known" else 1 - place)
+                    known = place if level == "known" else 1 - place
+                    score *= .9 + .2 * known if exact else .3 + 1.4 * known
                 entry = merged.setdefault(track_key(item["artist"], item["title"]), {**item, "scores": [], "seeds": [], "sources": []})
                 # Deezer на все песни исполнителя отвечает одинаково: это один совет, а не несколько.
                 voice = (source, norm(seed[0]))
@@ -690,7 +741,10 @@ def rank(results, level):
     for entry in merged.values():
         entry.pop("voices")
         scores = sorted(entry.pop("scores"), reverse=True)
-        entry["score"] = (scores[0] + .3 * sum(scores[1:4])) * random.uniform(.8, 1.2)
+        if exact:
+            entry["score"] = (scores[0] + .8 * sum(scores[1:6])) * (1 + .25 * (len(entry["sources"]) - 1)) * random.uniform(.9, 1.1)
+        else:
+            entry["score"] = (scores[0] + .3 * sum(scores[1:4])) * random.uniform(.8, 1.2)
     return merged
 
 
@@ -839,9 +893,9 @@ def forget():
 
 def candidates(results, level, job, keys=(), taken=()):
     """Предложения источников с учётом того, что волна помнит о треках; keys и taken пропускаются."""
-    merged = {key: item for key, item in rank(results, level).items() if key not in keys and key not in taken}
+    merged = {key: item for key, item in rank(results, level, job.exact).items() if key not in keys and key not in taken}
     for key, item in merged.items():
-        item["score"] *= job.memory.weights.get(key, 1)
+        item["score"] *= job.memory.weights.get(key, 1) * job.artist_weights.get(norm(item["artist"]), 1)
         item["familiar"] = key in job.memory.familiar
     return merged
 
@@ -897,7 +951,7 @@ def described(item):
     """Трек в том виде, в каком его получают интерфейс и плейлист."""
     reason = "Песня исполнителя" if item.get("own") else f"Похоже на {label(item['seeds'][0])}"
     return {"artist": item["artist"], "title": item["title"], "match": None, "url": item["url"],
-            "source": f"{reason} · {', '.join(NAMES[name] for name in item['sources'])}"}
+            "source": f"{reason} · {', '.join(LABELS[name] for name in item['sources'])}"}
 
 
 def remember_shown(chosen):
@@ -915,6 +969,14 @@ def ask_all(seeds, source, shares, job, pools, limit):
     Для «Всех источников» спрашиваются сразу все с ненулевой долей. У каждого свои потоки, поэтому медленный не задерживает остальных.
     """
     tasks = {}
+    if job.exact and source in ("auto", "all"):
+        # Один трек должны успеть посоветовать разные источники, поэтому спрашиваются все, а доли решают только, кого не спрашивать.
+        names = [name for name in NAMES if source == "auto" or shares[name]] + (["lastfm"] if settings()["lastfm_api_key"] else [])
+        for name in names:
+            pools.setdefault(name, ThreadPoolExecutor(WORKERS))
+            for seed in seeds[:EXACT_SEEDS.get(name, SEEDS)]:
+                tasks[pools[name].submit(collect, seed, name, job, pools["inner"])] = (seed, "auto")
+        return tasks
     for name, quota in split(limit, shares).items() if source == "all" else [(source, limit)]:
         if source == "all" and not shares[name]:
             continue
@@ -1155,21 +1217,49 @@ def run(key, job, options, download, epoch, about=None, recent=None, quick=QUICK
         job.done = True
 
 
-def own_part(artist, source, shares, level, limit, keys, shown, job):
-    """(песни самого исполнителя для начала волны, отправные точки из его популярных песен)."""
+def songs_of(artist, source, shares, job):
+    """(кто ответил, песни исполнителя, популярные первыми)."""
     order = [source] if source in ("yandex", "deezer") else [
         name for name in ("yandex", "deezer") if source == "auto" or source == "all" and shares[name]] or ["deezer"]
     for name in order:
         songs = job.ask(name, artist, "", lambda name=name: wave_sources.own_songs(name, artist))
         if songs:
-            break
-    else:
+            job.consider({name: songs})
+            return name, songs
+    return None, []
+
+
+def own_part(artist, source, shares, level, limit, keys, shown, job):
+    """(песни самого исполнителя для начала волны, отправные точки из его популярных песен)."""
+    name, songs = songs_of(artist, source, shares, job)
+    if not songs:
         return [], [(artist, "")]
-    job.consider({name: songs})
     found = {key: {**item, "own": True} for key, item in candidates([((artist, ""), {name: songs})], level, job, keys).items()}
     best = sorted(found.items(), key=lambda pair: (shown.get(pair[0], 0), -pair[1]["score"]))
     popular = songs[:10]
     return best[:max(1, limit // OWN_SHARE)], [(artist, item["title"]) for item in random.sample(popular, min(5, len(popular)))]
+
+
+def unheard_songs(ask, seeds, known):
+    """По одной незнакомой песне любимых исполнителей, до четверти списка."""
+    count = max(1, ask.goal // OWN_SHARE)
+    names = list({norm(artist): artist for artist, _ in seeds}.values())[:count + 2]   # Двое про запас: у кого-то знакомо всё.
+    pool = ThreadPoolExecutor(len(names))
+    tasks = {pool.submit(songs_of, artist, ask.source, ask.shares, ask.job): artist for artist in names}
+    wait(tasks, timeout=RESERVE_WAIT)
+    pool.shutdown(wait=False, cancel_futures=True)
+    memory, picked = ask.job.memory, []
+    skip = memory.banned | memory.early.keys() | memory.familiar | known
+    for task, artist in tasks.items():
+        if not task.done() or task.cancelled():
+            continue
+        name, songs = task.result()
+        found = candidates([((artist, ""), {name: songs})], ask.level, ask.job, skip) if songs else {}
+        popular = [key for item in songs if (key := track_key(item["artist"], item["title"])) in found][:5]
+        if popular:
+            key = random.choice(popular)
+            picked.append((key, {**found[key], "own": True}))
+    return picked[:count]
 
 
 def neighbours(job, chosen, artist):
@@ -1224,6 +1314,8 @@ class Kind(typing.NamedTuple):
     asks: tuple = ()     # что нужно указать: artist, title
     # Расходиться ли дальше, к похожему на находки: None — нет, 0 — только при недоборе, .5 — отдать этому половину списка.
     spread: float | None = None
+    # Точный отбор: важнее всего, сколько раз трек посоветовали. Продолжение тоже подбирается только от любимого.
+    exact: bool = False
 
 
 class Ask(typing.NamedTuple):
@@ -1256,6 +1348,14 @@ def start_starred(ask):
     return Start(*starred_seeds())
 
 
+def start_precise(ask):
+    loved = loved_songs(ask.history)
+    seeds, known = by_turns(list(loved.values())), set(loved)
+    ask.job.artist_weights = disliked_artists()
+    ask.job.begin("Ищу незнакомые песни любимых исполнителей")
+    return Start(seeds, known, unheard_songs(ask, seeds, known))
+
+
 def start_track(ask):
     seed = ask.about["artist"], ask.about["title"]
     return Start([seed], {track_key(*seed)})
@@ -1272,6 +1372,9 @@ KINDS = {kind.id: kind for kind in (
     Kind("wave", PLAYLIST_NAME, "Новые треки по вашим прослушиваниям и любимым исполнителям", "", "main", start_mine),
     Kind("starred", "Похожее на избранное", "Новые треки, похожие на любимые песни, альбомы и исполнителей",
          "Отправные точки — любимые песни, альбомы и исполнители из Navidrome.", "now", start_starred),
+    Kind("precise", "Точно в моём вкусе", "Самое похожее на любимые песни и те, что вы слушаете чаще всего",
+         f"Отправные точки — любимые песни из Navidrome и прослушанные больше {LOVED_PLAYS} раз. Чаще берётся то, что советуют "
+         "несколько источников или по нескольким песням.", "now", start_precise, exact=True),
     Kind("track", "По треку", "Новые треки, похожие на выбранную песню",
          "Половина списка — самое похожее на этот трек, остальное — похожее на лучшие находки.", "choose", start_track,
          asks=("artist", "title"), spread=.5),
@@ -1291,8 +1394,11 @@ def recommend(limit=25, level="known", source="auto", shares=None, job_id=None, 
     about = checked_about(about)
     job, notes, share = job or start_job(job_id, about), [], history_share()
     kind = kind_of(about)
-    recent = random.sample(recent, min(RECENT_SEEDS, len(recent))) if recent else []
+    job.exact = kind.exact
+    recent = random.sample(recent, min(RECENT_SEEDS, len(recent))) if recent and not kind.exact else []
     goal = (limit + 1) // 2 if recent else limit   # столько подбирается от исходного трека
+    if kind.exact:
+        share = 100   # Доля истории относится к «Моей волне», а здесь прослушивания — основа.
     job.begin("Читаю историю прослушиваний")
     history, imported, problem = read_history(share)
     if problem:
@@ -1304,7 +1410,7 @@ def recommend(limit=25, level="known", source="auto", shares=None, job_id=None, 
         with down_lock:
             down.pop(source, None)
     if about:
-        job.note(f"Волна по {about_text(about)}")
+        job.note(about_text(about))
     job.memory, job.familiar_limit = remember(history), max(1, limit // FAMILIAR)
     keys, shown = job.memory.banned, job.memory.early
     try:
@@ -1318,8 +1424,10 @@ def recommend(limit=25, level="known", source="auto", shares=None, job_id=None, 
     pools = {"inner": ThreadPoolExecutor(24)}
     weave = Weave(own, send)
     push, tasks, total, late = weave if send else None, {}, 0, False
-    if source == "all":
+    if source == "all" and not kind.exact:
         job.note("Доли источников: " + ", ".join(f"{NAMES[name]} — {part}%" for name, part in shares.items()))
+
+    pooled = "auto" if kind.exact and source == "all" else source
 
     def ask_about(seeds, count, keys, shown, before=()):
         """Спросить о похожем на seeds и дополнить before до count треков."""
@@ -1327,7 +1435,7 @@ def recommend(limit=25, level="known", source="auto", shares=None, job_id=None, 
         now = max(0, quick - (len(before) - len(own)))
         asked = ask_all(seeds, source, shares, job, pools, count - len(before))
         tasks.update(asked)
-        chosen, total, slow = gather(asked, keys, shown, shares if source == "all" else {source: 100}, level, count, push, job, before, now)
+        chosen, total, slow = gather(asked, keys, shown, shares if source == "all" and not kind.exact else {pooled: 100}, level, count, push, job, before, now)
         late = late or slow
         return chosen
 
@@ -1346,7 +1454,7 @@ def recommend(limit=25, level="known", source="auto", shares=None, job_id=None, 
                 seeds = seeds + further
                 chosen = ask_about(seeds, goal, keys, shown, chosen)
         else:
-            chosen = ask_about(seeds, goal, keys, shown)
+            chosen = ask_about(seeds, goal, keys, shown, own)
         if recent and not weave.stopped:
             job.note("Вторая половина — похожее на прослушанное в этой волне: " + ", ".join(map(label, recent)))
             seeds = seeds + recent

@@ -128,6 +128,8 @@ def _state(row, now):
         if row["move_attempts"] >= MAX_MOVE_ATTEMPTS:
             return "failed", row["result"]
         return "downloading", None  # Файл ещё переносится в библиотеку.
+    if row["status"] == "found" and row["download_enabled"]:
+        return "waiting", None  # Найден, но скачивание придержано ради первых треков волны.
     group = STATES.get(row["status"], "waiting")
     return group, row["error"] or row["result"] if group in ("failed", "not_found") else None
 
@@ -160,7 +162,7 @@ def _find_in_navidrome(rows):
 def payload(portion_id):
     with connect() as db:
         portion = db.execute("SELECT * FROM wave_portions WHERE id=?", (portion_id,)).fetchone()
-        rows = [dict(row) for row in db.execute("""SELECT p.*,t.status,t.result,t.error,t.download_percent,t.move_attempts
+        rows = [dict(row) for row in db.execute("""SELECT p.*,t.status,t.result,t.error,t.download_percent,t.move_attempts,t.download_enabled
             FROM wave_portion_items p LEFT JOIN tracks t ON t.id=p.track_id WHERE p.portion_id=? ORDER BY p.id""", (portion_id,))]
     if not portion:
         return None
