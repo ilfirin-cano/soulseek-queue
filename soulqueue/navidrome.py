@@ -12,18 +12,24 @@ import requests
 
 from . import state
 from .config import NAVIDROME_PASSWORD, NAVIDROME_SCAN_TARGETS, NAVIDROME_URL, NAVIDROME_USERNAME
-from .db import settings
+from .db import connect, person, settings
 
 log = logging.getLogger("soulqueue")
 NEW_SONGS = 200     # среди стольких последних песен библиотеки ищутся только что скачанные
 
 
 def connection():
-    """Адрес, имя и пароль: сохранённые в интерфейсе либо из переменных окружения."""
+    """Адрес, имя и пароль: сохранённые в интерфейсе либо из переменных окружения. У каждого человека свой вход."""
     cfg = settings()
     if cfg["navidrome_url"]:
-        return cfg["navidrome_url"], cfg["navidrome_username"], cfg["navidrome_password"]
-    return NAVIDROME_URL, NAVIDROME_USERNAME, NAVIDROME_PASSWORD
+        access = cfg["navidrome_url"], cfg["navidrome_username"], cfg["navidrome_password"]
+    else:
+        access = NAVIDROME_URL, NAVIDROME_USERNAME, NAVIDROME_PASSWORD
+    if not person.get():
+        return access
+    with connect() as db:
+        row = db.execute("SELECT username,password FROM people WHERE id=?", (person.get(),)).fetchone()
+    return (access[0], row["username"], row["password"]) if row else (access[0], "", "")
 
 
 def enabled():
@@ -70,8 +76,8 @@ def navidrome_call(method, wait_seconds=15, access=None, **params):
     return payload
 
 
-# Вход в собственный API Navidrome: он ограничивает число входов, поэтому один токен служит многим запросам.
-session, session_lock = {}, threading.Lock()
+# Входы в собственный API Navidrome: он ограничивает их число, поэтому один токен служит многим запросам.
+sessions, session_lock = {}, threading.Lock()
 
 
 def _native_request(method, url, **kwargs):
@@ -88,40 +94,55 @@ def _native_request(method, url, **kwargs):
     except requests.ConnectionError as exc:
         raise RuntimeError("Нет соединения с Navidrome") from exc
     except (requests.RequestException, ValueError) as exc:
-        raise RuntimeError("Navidrome не отдал список песен") from exc
+        raise RuntimeError("Navidrome не отдал данные") from exc
 
 
-def native_songs(**params):
-    """Песни из собственного API Navidrome: в Subsonic API нет ни сортировки по прослушиваниям, ни настоящих путей."""
-    access = url, username, password = connection()
+def log_in(access):
+    """Войти в Navidrome, запомнить токен и вернуть ответ: token, id, isAdmin."""
+    url, username, password = access
+    try:
+        found = _native_request("POST", f"{url}/auth/login", json={"username": username, "password": password})
+    except PermissionError as exc:
+        raise RuntimeError("Navidrome не принял имя или пароль") from exc
+    if not isinstance(found, dict) or not found.get("token"):
+        raise RuntimeError("Navidrome не отдал данные")
+    sessions[access] = found["token"]
+    return found
+
+
+def native_call(method, path, access=None, **kwargs):
+    """Запрос к собственному API Navidrome: в Subsonic API нет ни сортировки по прослушиваниям, ни настоящих путей, ни смены владельца."""
+    access = access or connection()
 
     def token(refused=None):
         with session_lock:
-            if session.get("access") != access or session["token"] == refused:
-                session.clear()
-                value = _native_request("POST", f"{url}/auth/login", json={"username": username, "password": password}).get("token")
-                if not value:
-                    raise RuntimeError("Navidrome не отдал список песен")
-                session.update(access=access, token=value)
-            return session["token"]
+            if sessions.get(access) in (None, refused):
+                return log_in(access)["token"]
+            return sessions[access]
 
-    def songs(value):
-        return _native_request("GET", f"{url}/api/song", headers={"X-ND-Authorization": f"Bearer {value}"}, params=params)
+    def call(value):
+        return _native_request(method, f"{access[0]}/api/{path}", headers={"X-ND-Authorization": f"Bearer {value}"}, **kwargs)
 
+    value = token()
     try:
-        value = token()
+        return call(value)
+    except PermissionError:
         try:
-            return songs(value)
-        except PermissionError:
-            return songs(token(refused=value))  # Токен устарел.
-    except PermissionError as exc:
-        raise RuntimeError("Navidrome не принял имя или пароль") from exc
+            return call(token(refused=value))  # Токен устарел.
+        except PermissionError as exc:
+            raise RuntimeError("Navidrome не принял имя или пароль") from exc
+
+
+def native_songs(access=None, **params):
+    return native_call("GET", "song", access, params=params)
 
 
 def played_songs(count):
     """Самые частые и недавно прослушанные песни, до count тех и других."""
+    access = connection()   # Потоки ниже не знают, для кого идёт работа.
+
     def songs(order):
-        return native_songs(_sort=order, _order="DESC", _start=0, _end=count)
+        return native_songs(access, _sort=order, _order="DESC", _start=0, _end=count)
 
     with ThreadPoolExecutor(2) as pool:
         found = {song["id"]: song for page in pool.map(songs, ("playCount", "playDate")) for song in page}
@@ -183,6 +204,7 @@ def check_connection():
 
 
 def navidrome_scan_monitor():
+    from . import people  # Он сам пользуется этим модулем.
     while True:
         state.navidrome_scan_event.wait()
         state.navidrome_scan_event.clear()
@@ -192,5 +214,6 @@ def navidrome_scan_monitor():
             navidrome_call("startScan", **({"target": NAVIDROME_SCAN_TARGETS} if NAVIDROME_SCAN_TARGETS else {}))
             while navidrome_call("getScanStatus").get("scanStatus", {}).get("scanning"):
                 time.sleep(0.5)
+            people.hand_over()
         except Exception as exc:
             log.warning("Could not refresh Navidrome after playlist update: %s", exc)

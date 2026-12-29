@@ -373,6 +373,7 @@ $('#settings-open').onclick = event => {
     settingsForm.elements.api_key.placeholder = values.api_key_set ? 'Сохранён · введите новый для замены' : 'Не задан';
     await loadNavidrome();
     await loadAccessKey();
+    await loadPeople();
     toggleSettings(true);
     settingsForm.elements.slskd_url.focus();
   });
@@ -443,6 +444,49 @@ $('#access-key-delete').onclick = event => {
     if (!await ask({title: 'Удалить ключ?', text: 'Плеер потеряет доступ, пока вы не создадите новый.', ok: 'Удалить', danger: true})) return;
     await api('/api/access-key', {method: 'DELETE'});
     await loadAccessKey();
+  });
+};
+/* Другие пользователи со своими волнами */
+async function loadPeople({username = '', key = ''} = {}) {
+  const {people, problem} = await api('/api/people');
+  $('#people-problem').hidden = !problem;
+  $('#people-problem').textContent = problem || '';
+  $('#people-key-field').hidden = !key;
+  $('#people-key-label').textContent = `Ключ для ${username}`;
+  $('#people-key').value = key;
+  $('#people-list').replaceChildren(...people.map(personRow));
+  if (key) $('#people-key').select();
+}
+function personRow({id, username, problem}) {
+  const row = document.createElement('li'), name = document.createElement('strong');
+  name.textContent = username;
+  row.append(name);
+  const button = (text, action) => {
+    const element = Object.assign(document.createElement('button'), {type: 'button', className: 'text-button', textContent: text});
+    element.onclick = () => act(element, action);
+    row.append(element);
+  };
+  button('Заменить ключ', async () => {
+    if (!await ask({title: `Заменить ключ для ${username}?`, text: 'Плеер с прежним ключом потеряет доступ.', ok: 'Заменить', danger: true})) return;
+    await loadPeople({username, key: (await api(`/api/people/${id}/key`, {method: 'POST'})).key});
+  });
+  button('Удалить', async () => {
+    if (!await ask({title: `Удалить пользователя ${username}?`, text: 'Его ключ перестанет работать, а его волны и «Загрузки» исчезнут из Navidrome. Скачанные файлы и учётная запись Navidrome останутся.', ok: 'Удалить', danger: true})) return;
+    await api(`/api/people/${id}`, {method: 'DELETE'});
+    await loadPeople();
+  });
+  if (problem) row.append(Object.assign(document.createElement('small'), {textContent: problem}));
+  return row;
+}
+$('#people-form').onsubmit = event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  act(form.querySelector('.full'), async () => {
+    const body = Object.fromEntries(new FormData(form));
+    const {key} = await api('/api/people', {method: 'POST', body});
+    form.reset();
+    toast(key ? 'Пользователь добавлен' : 'Пароль обновлён');
+    await loadPeople({username: body.username, key: key || ''});
   });
 };
 $('#settings-close').onclick = () => { toggleSettings(false); $('#settings-open').focus(); };

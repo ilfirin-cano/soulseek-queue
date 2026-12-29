@@ -12,12 +12,30 @@ import uuid
 from . import navidrome, state
 from .config import (AUDIO_EXTS, DOWNLOAD_DESTINATION_PATH, DOWNLOADS_PLAYLIST_ID, DOWNLOADS_PLAYLIST_NAME,
                      NAVIDROME_MUSIC_PATH, NAVIDROME_PLAYLIST_PATH, RECENT_PLAYLIST_ID, RECENT_PLAYLIST_NAME, REQUEST_PLAYLIST_ID,
-                     STATUS_GROUPS, WAVE_PLAYLIST_ID, sql_list)
-from .db import connect, save_settings, settings
+                     STATUS_GROUPS, WAVE_PLAYLIST_ID, personal_id, split_playlist, sql_list)
+from .db import as_person, connect, person, save_settings, settings
 
 log = logging.getLogger("soulqueue")
 playlist_sync_lock = threading.Lock()
 playlist_seed_lock = threading.Lock()
+
+
+def own_id(base):
+    """Номер личного плейлиста того, для кого идёт работа."""
+    return personal_id(base, person.get())
+
+
+def own_name(name):
+    """Название личного плейлиста в сервисе: папки и файлы M3U разных людей не должны совпадать."""
+    if not person.get():
+        return name
+    with connect() as db:
+        row = db.execute("SELECT username FROM people WHERE id=?", (person.get(),)).fetchone()
+    return f"{name} ({row['username'] if row else person.get()})"
+
+
+def is_downloads(playlist_id):
+    return split_playlist(playlist_id)[0] == DOWNLOADS_PLAYLIST_ID
 
 
 def recommendation_item_id(item, playlist_id=RECENT_PLAYLIST_ID):
@@ -116,10 +134,11 @@ def library_file(relative):
     return None
 
 
-def queue_recommendations(items, start=True, download=True, batch=None):
+def queue_recommendations(items, start=True, download=True, batch=None, playlist_id=None):
     """Добавить рекомендации или строки пользователя (line) в очередь, связав их с плейлистом.
 
     batch — (номер, время) списка, который пополняется частями: для очереди это один список.
+    playlist_id — куда положить строки пользователя; без него — в «Загрузки» владельца сервиса.
     """
     valid = []
     for item in items:
@@ -142,17 +161,17 @@ def queue_recommendations(items, start=True, download=True, batch=None):
         with connect() as db:
             for item, line in valid:
                 recommendation_id = item.get("id")
-                playlist_id = None
+                target = playlist_id
                 if recommendation_id:
                     existing = db.execute("SELECT track_id,playlist_id,local_path FROM recommendation_items WHERE id=?", (recommendation_id,)).fetchone()
                     if existing and (existing["track_id"] or library_file(existing["local_path"])):
                         skipped += 1
                         continue
                     if existing:
-                        playlist_id = existing["playlist_id"]
+                        target = existing["playlist_id"]
                 track_id = str(uuid.uuid4())
                 db.execute("INSERT INTO tracks(id,title,query,status,created,updated,batch_id,download_enabled,recommendation_id,playlist_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                           (track_id, line, line, status, now, now, batch_id, int(download), recommendation_id, playlist_id))
+                           (track_id, line, line, status, now, now, batch_id, int(download), recommendation_id, target))
                 if recommendation_id:
                     db.execute("UPDATE recommendation_items SET track_id=? WHERE id=?", (track_id, recommendation_id))
                 added += 1
@@ -168,7 +187,7 @@ def _playlist_entries(playlist_id):
     _seed_playlist_entries(playlist_id)
     root = pathlib.Path(DOWNLOAD_DESTINATION_PATH or NAVIDROME_MUSIC_PATH or ".").resolve()
     with connect() as db:
-        order = "position DESC,id DESC" if playlist_id == DOWNLOADS_PLAYLIST_ID else "position,id"
+        order = "position DESC,id DESC" if is_downloads(playlist_id) else "position,id"
         rows = db.execute(f"SELECT * FROM playlist_entries WHERE playlist_id=? AND removed_at IS NULL ORDER BY {order}", (playlist_id,)).fetchall()
     entries = []
     for row in rows:
@@ -210,7 +229,7 @@ def _seed_playlist_entries_locked(playlist_id):
             return
         ordered = []
         # В «Загрузках» порядок обратный, и прежний M3U для них не нужен: файлы встают по времени.
-        if output.is_file() and playlist_id != DOWNLOADS_PLAYLIST_ID:
+        if output.is_file() and not is_downloads(playlist_id):
             try:
                 prior_lines = output.read_text(encoding="utf-8-sig").splitlines()
                 for index, line in enumerate(prior_lines):
@@ -244,14 +263,14 @@ def _seed_playlist_entries_locked(playlist_id):
                     relative = candidate.relative_to(root).as_posix()
                     if relative.casefold() not in known:
                         extra.append((relative, candidate.stem, None))
-            if playlist_id == DOWNLOADS_PLAYLIST_ID:
+            if is_downloads(playlist_id):
                 tracks = {row["local_path"]: row for row in db.execute("SELECT id,title,local_path FROM tracks WHERE local_path<>''")}
                 extra = [(path, tracks[path]["title"], tracks[path]["id"]) if path in tracks else (path, title, None) for path, title, _ in extra]
                 extra.sort(key=lambda entry: saved_at(entry[0]))
             ordered.extend(extra)
         for position, (path, title, track_id) in enumerate(ordered, start=1):
             db.execute("INSERT OR IGNORE INTO playlist_entries(playlist_id,position,path,title,track_id,created) VALUES(?,?,?,?,?,?)",
-                       (playlist_id, position, path, title, track_id, saved_at(path) if playlist_id == DOWNLOADS_PLAYLIST_ID else time.time()))
+                       (playlist_id, position, path, title, track_id, saved_at(path) if is_downloads(playlist_id) else time.time()))
 
 
 def _playlist_m3u_content(playlist_id):
@@ -317,7 +336,7 @@ def start_request(run, at, about=None):
     save_settings({"wave_request_run": run or uuid.uuid4().hex, "wave_request_from": at,
                    "wave_request_last_heard": at})
     remember_request(about)
-    _release(REQUEST_PLAYLIST_ID, at)
+    _release(own_id(REQUEST_PLAYLIST_ID), at)
 
 
 def start_over(run, at):
@@ -325,13 +344,16 @@ def start_over(run, at):
     if settings()["wave_run"] == run:
         return
     save_settings({"wave_run": run, "wave_from": at})
-    _release(WAVE_PLAYLIST_ID, at)
+    _release(own_id(WAVE_PLAYLIST_ID), at)
 
 
 def begun_at(playlist_id):
     """С какого времени идёт нынешняя волна плейлиста: треки, заказанные раньше, в него уже не попадают."""
-    key = {REQUEST_PLAYLIST_ID: "wave_request_from", WAVE_PLAYLIST_ID: "wave_from"}.get(playlist_id)
-    return float(settings()[key]) if key else 0
+    key = {REQUEST_PLAYLIST_ID: "wave_request_from", WAVE_PLAYLIST_ID: "wave_from"}.get(split_playlist(playlist_id)[0])
+    if not key:
+        return 0
+    with as_person(split_playlist(playlist_id)[1]):
+        return float(settings()[key])
 
 
 def _release(playlist_id, at):
@@ -363,22 +385,24 @@ def request_heard(limit):
     with connect() as db:
         rows = db.execute("""SELECT title FROM playlist_entries WHERE playlist_id=:playlist AND created>=:at AND heard_at>=:at
             ORDER BY heard_at DESC LIMIT :limit""",
-                          {"playlist": REQUEST_PLAYLIST_ID, "at": float(settings()["wave_request_from"]), "limit": limit}).fetchall()
+                          {"playlist": own_id(REQUEST_PLAYLIST_ID), "at": float(settings()["wave_request_from"]), "limit": limit}).fetchall()
     parts = [re.split(r"\s+[-–—]\s+", row["title"], maxsplit=1) for row in rows]
     return [tuple(part) for part in parts if len(part) == 2]
 
 
-def downloads_folder():
-    """Папка отдельных загрузок. Их плейлист появляется с первой из них и забирает то, что уже лежит в папке."""
+def downloads_folder(person_id=""):
+    """Папка отдельных загрузок человека. Их плейлист появляется с первой из них и забирает то, что уже лежит в папке."""
+    playlist_id = personal_id(DOWNLOADS_PLAYLIST_ID, person_id)
     with connect() as db:
-        playlist = db.execute("SELECT name FROM recommendation_playlists WHERE id=?", (DOWNLOADS_PLAYLIST_ID,)).fetchone()
+        playlist = db.execute("SELECT name FROM recommendation_playlists WHERE id=?", (playlist_id,)).fetchone()
     if playlist:
         return safe_playlist_folder(playlist["name"])
-    name = unique_playlist_name(DOWNLOADS_PLAYLIST_NAME, DOWNLOADS_PLAYLIST_ID)
+    with as_person(person_id):
+        name = unique_playlist_name(own_name(DOWNLOADS_PLAYLIST_NAME), playlist_id)
     with connect() as db:
         db.execute("INSERT OR IGNORE INTO recommendation_playlists(id,name,category,updated) VALUES(?,?,?,?)",
-                   (DOWNLOADS_PLAYLIST_ID, name, DOWNLOADS_PLAYLIST_ID, time.time()))
-    _seed_playlist_entries(DOWNLOADS_PLAYLIST_ID)
+                   (playlist_id, name, DOWNLOADS_PLAYLIST_ID, time.time()))
+    _seed_playlist_entries(playlist_id)
     return safe_playlist_folder(name)
 
 
@@ -482,7 +506,10 @@ def delete_playlist(playlist_id):
             playlist = db.execute("SELECT name FROM recommendation_playlists WHERE id=?", (playlist_id,)).fetchone()
             if not playlist:
                 return False
-            db.execute("UPDATE tracks SET playlist_id=NULL,recommendation_id=NULL WHERE playlist_id=?", (playlist_id,))
+            # Недокачанное попадёт в «Загрузки» того же человека.
+            owner = split_playlist(playlist_id)[1]
+            db.execute("UPDATE tracks SET playlist_id=?,recommendation_id=NULL WHERE playlist_id=?",
+                       (personal_id(DOWNLOADS_PLAYLIST_ID, owner) if owner else None, playlist_id))
             db.execute("DELETE FROM playlist_entries WHERE playlist_id=?", (playlist_id,))
             db.execute("DELETE FROM recommendation_items WHERE playlist_id=?", (playlist_id,))
             db.execute("DELETE FROM recommendation_playlists WHERE id=?", (playlist_id,))

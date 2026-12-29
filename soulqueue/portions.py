@@ -8,7 +8,7 @@ import threading
 import time
 
 from . import navidrome, state
-from .config import DOWNLOADS_PLAYLIST_ID, MAX_MOVE_ATTEMPTS, STATUS_GROUPS, WAVE_PLAYLISTS, sql_list
+from .config import DOWNLOADS_PLAYLIST_ID, MAX_MOVE_ATTEMPTS, REQUEST_PLAYLIST_ID, STATUS_GROUPS, WAVE_PLAYLIST_ID, sql_any
 from .db import connect
 from .playlists import library_file
 
@@ -29,7 +29,8 @@ def begin(portion_id):
         db.execute("INSERT OR REPLACE INTO wave_portions(id,created) VALUES(?,?)", (portion_id, time.time()))
         # Волну по запросу могут продолжить и спустя много порций «Моей волны», поэтому текущая не удаляется.
         # Список отдельных загрузок хранится так же и не удаляется никогда.
-        old = f"""(SELECT id FROM wave_portions WHERE id NOT IN ('{DOWNLOADS_PLAYLIST_ID}',(SELECT value FROM settings WHERE key='wave_request_run'))
+        old = f"""(SELECT id FROM wave_portions WHERE NOT {sql_any("id", DOWNLOADS_PLAYLIST_ID)}
+                AND id NOT IN (SELECT value FROM settings WHERE {sql_any("key", "wave_request_run")})
             ORDER BY created DESC,rowid DESC LIMIT -1 OFFSET ?)"""
         db.execute(f"DELETE FROM wave_portion_items WHERE portion_id IN {old}", (KEEP,))
         db.execute(f"DELETE FROM wave_portions WHERE id IN {old}", (KEEP,))
@@ -170,7 +171,7 @@ def payload(portion_id):
     found = _find_in_navidrome(missing) if missing else {}
     with connect() as db:
         entries = {row["path"]: row for row in db.execute(f"""SELECT path,position,MAX(created,COALESCE(fresh_from,0)) AS added
-            FROM playlist_entries WHERE removed_at IS NULL AND playlist_id IN {sql_list(WAVE_PLAYLISTS)}""")}
+            FROM playlist_entries WHERE removed_at IS NULL AND {sql_any("playlist_id", WAVE_PLAYLIST_ID, REQUEST_PLAYLIST_ID)}""")}
     now, items = time.time(), []
     for position, row in enumerate(rows, start=1):
         if row["gone"]:

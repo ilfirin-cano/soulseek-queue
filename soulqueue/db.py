@@ -1,12 +1,25 @@
 """SQLite: схема, миграции, настройки и запись состояния треков."""
+import contextlib
+import contextvars
 import os
 import sqlite3
 import time
 
 from . import config
-from .config import DEFAULTS, RUNNING_SEARCHES, sql_list
+from .config import DEFAULTS, PERSONAL_SETTINGS, RUNNING_SEARCHES, personal_id, sql_list
 
 SCHEMA_VERSION = 4
+# Для кого сейчас идёт работа: номер человека, у владельца сервиса он пустой. Новый поток начинает с владельца.
+person = contextvars.ContextVar("person", default="")
+
+
+@contextlib.contextmanager
+def as_person(person_id):
+    token = person.set(person_id)
+    try:
+        yield
+    finally:
+        person.reset(token)
 
 
 def connect():
@@ -76,11 +89,11 @@ def init_db():
         db.execute("""CREATE TABLE IF NOT EXISTS wave_history (
             key TEXT PRIMARY KEY, artist TEXT NOT NULL, title TEXT NOT NULL,
             plays INTEGER NOT NULL, last_played REAL NOT NULL)""")
-        db.execute("CREATE TABLE IF NOT EXISTS wave_shown (key TEXT PRIMARY KEY, shown REAL NOT NULL)")
-        existing = {row["name"] for row in db.execute("PRAGMA table_info(wave_shown)")}
-        for name in ("artist", "title"):
-            if name not in existing:
-                db.execute(f"ALTER TABLE wave_shown ADD COLUMN {name} TEXT")
+        _init_shown(db)
+        # Остальные пользователи. Владелец сервиса здесь не записан: его вход и ключ лежат в настройках.
+        db.execute("""CREATE TABLE IF NOT EXISTS people (
+            id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, password TEXT NOT NULL,
+            key_hash TEXT NOT NULL UNIQUE, navidrome_id TEXT, created REAL NOT NULL)""")
         existing = {row["name"] for row in db.execute("PRAGMA table_info(tracks)")}
         for name, definition in ADDED_COLUMNS.items():
             if name not in existing:
@@ -117,6 +130,20 @@ def init_db():
         if version < SCHEMA_VERSION:
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         _recover_interrupted(db)
+
+
+def _init_shown(db):
+    """Показанное в подборах, у каждого человека своё."""
+    existing = {row["name"] for row in db.execute("PRAGMA table_info(wave_shown)")}
+    if existing and "person" not in existing:
+        db.execute("ALTER TABLE wave_shown RENAME TO wave_shown_old")
+    db.execute("""CREATE TABLE IF NOT EXISTS wave_shown (
+        key TEXT NOT NULL, shown REAL NOT NULL, artist TEXT, title TEXT, person TEXT NOT NULL DEFAULT '', PRIMARY KEY(person,key))""")
+    if existing and "person" not in existing:
+        # До версии 0.0.30 показанное хранилось без названий.
+        names = "artist,title" if "artist" in existing else "NULL,NULL"
+        db.execute(f"INSERT INTO wave_shown(key,shown,artist,title) SELECT key,shown,{names} FROM wave_shown_old")
+        db.execute("DROP TABLE wave_shown_old")
 
 
 def _init_wave_log(db):
@@ -211,6 +238,9 @@ def _recover_interrupted(db):
 def settings():
     with connect() as db:
         result = {r["key"]: r["value"] for r in db.execute("SELECT key,value FROM settings")}
+    if person.get():
+        for key in PERSONAL_SETTINGS:
+            result[key] = result.get(personal_id(key, person.get()), str(DEFAULTS[key]))
     for key in ("search_seconds", "retry_seconds", "concurrency", "match_threshold", "retry_match_threshold",
                 "download_stall_seconds", "download_max_retries"):
         result[key] = int(result[key])
@@ -224,7 +254,7 @@ def settings():
 def save_settings(values):
     with connect() as db:
         db.executemany("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                       [(key, str(value)) for key, value in values.items()])
+                       [(personal_id(key, person.get()) if key in PERSONAL_SETTINGS else key, str(value)) for key, value in values.items()])
 
 
 def get_track(track_id):

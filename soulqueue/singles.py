@@ -6,9 +6,9 @@ import uuid
 from . import navidrome, portions, state
 from .catalog import item_key
 from .config import DOWNLOADS_PLAYLIST_ID
-from .db import connect
+from .db import connect, person
 from .downloads import retry_track
-from .playlists import queue_recommendations
+from .playlists import own_id, queue_recommendations
 from .wave_sources import norm
 
 KEEP = 200    # столько последних загрузок помнится; файлы и плейлист от этого не зависят
@@ -17,7 +17,7 @@ order_lock = threading.Lock()
 
 def listing():
     """Последние загрузки, новые сверху, в том же виде, что и треки порции, и с ключом key из поиска."""
-    portion = portions.payload(DOWNLOADS_PLAYLIST_ID)
+    portion = portions.payload(own_id(DOWNLOADS_PLAYLIST_ID))
     if not portion:
         return {"items": [], "done": True, "paused": state.pause_event.is_set(), "slskd_error": state.slskd_error, "navidrome_error": None}
     items = [{"key": item_key(item["artist"], item["title"]), **{name: item[name] for name in
@@ -30,7 +30,7 @@ def order(artist, title):
     artist, title = (" ".join(str(value or "").split())[:300] for value in (artist, title))
     if not norm(artist) or not norm(title):
         raise ValueError("Укажите исполнителя и название трека.")
-    key = item_key(artist, title)
+    key, downloads_id = item_key(artist, title), own_id(DOWNLOADS_PLAYLIST_ID)
     with order_lock:
         known = next((item for item in listing()["items"] if item["key"] == key), None)
         if known and known["state"] in (*portions.PENDING, "ready"):
@@ -38,7 +38,7 @@ def order(artist, title):
             return known, False
         with connect() as db:
             rows = [row for row in db.execute("""SELECT p.id,p.artist,p.title,p.track_id,p.path,t.status FROM wave_portion_items p
-                LEFT JOIN tracks t ON t.id=p.track_id WHERE p.portion_id=? ORDER BY p.id DESC""", (DOWNLOADS_PLAYLIST_ID,))
+                LEFT JOIN tracks t ON t.id=p.track_id WHERE p.portion_id=? ORDER BY p.id DESC""", (downloads_id,))
                     if item_key(row["artist"], row["title"]) == key]
         if known and known["state"] == "failed" and rows[0]["path"]:
             # Файл на месте, его не увидел Navidrome: качать заново незачем, нужно только поискать ещё раз.
@@ -51,15 +51,16 @@ def order(artist, title):
         _resume()
         if not track_id:
             batch = str(uuid.uuid4())
-            queue_recommendations([{"line": f"{artist} - {title}"}], batch=(batch, time.time()))
+            queue_recommendations([{"line": f"{artist} - {title}"}], batch=(batch, time.time()),
+                                  playlist_id=downloads_id if person.get() else None)
             with connect() as db:
                 track_id = db.execute("SELECT id FROM tracks WHERE batch_id=?", (batch,)).fetchone()["id"]
         with connect() as db:
             db.executemany("DELETE FROM wave_portion_items WHERE id=?", [(row["id"],) for row in rows])
-        portions.add_track(DOWNLOADS_PLAYLIST_ID, artist, title, track_id)
+        portions.add_track(downloads_id, artist, title, track_id)
         with connect() as db:
             db.execute("""DELETE FROM wave_portion_items WHERE portion_id=? AND id NOT IN (SELECT id FROM wave_portion_items
-                WHERE portion_id=? ORDER BY id DESC LIMIT ?)""", (DOWNLOADS_PLAYLIST_ID, DOWNLOADS_PLAYLIST_ID, KEEP))
+                WHERE portion_id=? ORDER BY id DESC LIMIT ?)""", (downloads_id, downloads_id, KEEP))
         return listing_item(key), True
 
 

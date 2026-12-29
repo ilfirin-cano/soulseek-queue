@@ -17,7 +17,7 @@
         <span class="connection" id="connection-navidrome">Navidrome</span>
         <span class="connection" id="connection-search">Поиск</span>
       </div>
-      <span class="version-label">v0.0.35</span>
+      <span class="version-label">v0.0.36</span>
       <button class="icon-button" id="settings-open" aria-label="Настройки" aria-expanded="false" aria-controls="settings-panel" title="Настройки">⚙</button>
     </div>
   </header>
@@ -275,6 +275,16 @@
     <button class="primary full" type="button" id="access-key-create"></button>
     <button class="text-button" type="button" id="access-key-delete" hidden>Удалить ключ</button>
   </section>
+  <form id="people-form">
+    <h3>Другие пользователи</h3>
+    <p class="form-note">У каждого свои «Моя волна», «Волна по запросу» и «Загрузки» по его прослушиваниям. Настройки подбора общие.</p>
+    <p class="form-note" id="people-problem" hidden></p>
+    <ul id="people-list"></ul>
+    <label id="people-key-field" hidden><span id="people-key-label"></span><input id="people-key" readonly><small>Скопируйте его сейчас: больше он не покажется. Введите его в плеере этого пользователя.</small></label>
+    <label>Имя пользователя в Navidrome<input name="username" autocomplete="off" required></label>
+    <label>Его пароль<input name="password" type="password" autocomplete="new-password" required><small>По нему сервис узнаёт, что прослушано. Если пароль сменится, введите новый здесь же: ключ останется прежним.</small></label>
+    <button class="primary full">Добавить пользователя</button>
+  </form>
 </aside>
 </div>
 

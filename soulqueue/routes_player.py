@@ -1,28 +1,22 @@
 """HTTP API для плеера: /api/v1, вход только с ключом. И управление этим ключом из веб-интерфейса."""
-import hashlib
 import hmac
-import secrets
 import threading
 import time
 
 from flask import Blueprint, jsonify, request
 
-from . import autofill, catalog, navidrome, portions, singles, state, wave
+from . import autofill, catalog, navidrome, people, portions, singles, state, wave
 from .config import API_ACCESS_KEY
-from .db import save_settings, settings
-from .routes_queue import json_body
+from .db import person, save_settings, settings
+from .routes_queue import abandon, json_body
 
 bp = Blueprint("player", __name__, url_prefix="/api/v1")
 key_bp = Blueprint("access_key", __name__)
 
 
-def digest(key):
-    return hashlib.sha256(key.encode("utf-8")).hexdigest()
-
-
 def expected_digest():
-    """Хеш действующего ключа; пусто, если ключа нет. Ключ из окружения важнее созданного в интерфейсе."""
-    return digest(API_ACCESS_KEY) if API_ACCESS_KEY else settings()["api_access_key_hash"]
+    """Хеш ключа владельца; пусто, если ключа нет. Ключ из окружения важнее созданного в интерфейсе."""
+    return people.digest(API_ACCESS_KEY) if API_ACCESS_KEY else settings()["api_access_key_hash"]
 
 
 # Плеер опрашивает порцию каждые несколько секунд, поэтому в лог идут только изменившиеся ответы.
@@ -33,7 +27,7 @@ AHEAD = 2     # с таким запасом в очереди плеер дож
 
 def note(key, text, repeat=None):
     """Записать обращение в лог подбора, если ответ на такое же обращение изменился или прошло repeat секунд."""
-    now = time.time()
+    now, key = time.time(), (person.get(), key)
     with logged_lock:
         before = logged.get(key)
         if before and before[0] == text and (repeat is None or now - before[1] < repeat):
@@ -46,14 +40,24 @@ def note(key, text, repeat=None):
 
 @bp.before_request
 def check_key():
-    expected = expected_digest()
+    """Впустить с ключом и запомнить, чей он: дальше всё делается для этого человека."""
+    given, expected = people.digest(request.headers.get("X-API-Key", "")), expected_digest()
+    if someone := people.by_digest(given):
+        person.set(someone)
+        return None
     if not expected:
         note("denied", "Обращение к /api/v1 отклонено: ключ доступа не создан", REPEAT_SECONDS)
         return jsonify(error="Ключ доступа ещё не создан. Создайте его в настройках приложения."), 401
-    if not hmac.compare_digest(digest(request.headers.get("X-API-Key", "")), expected):
+    if not hmac.compare_digest(given, expected):
         note("denied", "Обращение к /api/v1 отклонено: неверный ключ", REPEAT_SECONDS)
         return jsonify(error="Неверный ключ доступа. Передайте его в заголовке X-API-Key."), 401
     return None
+
+
+@bp.teardown_request
+def forget_person(_):
+    # Поток сервера обслужит ещё много запросов, в том числе от других.
+    person.set("")
 
 
 @bp.get("/status")
@@ -254,8 +258,8 @@ def create_key():
     """Создать ключ или заменить прежний. Сам ключ виден только в этом ответе."""
     if API_ACCESS_KEY:
         return jsonify(error="Ключ задан переменной API_ACCESS_KEY, поменяйте его там."), 409
-    key = secrets.token_urlsafe(32)
-    save_settings({"api_access_key_hash": digest(key)})
+    key = people.new_key()
+    save_settings({"api_access_key_hash": people.digest(key)})
     return jsonify(key=key), 201
 
 
@@ -264,4 +268,38 @@ def delete_key():
     if API_ACCESS_KEY:
         return jsonify(error="Ключ задан переменной API_ACCESS_KEY, уберите его там."), 409
     save_settings({"api_access_key_hash": ""})
+    return jsonify(ok=True)
+
+
+@key_bp.get("/api/people")
+def list_people():
+    """Другие пользователи; problem — почему сервис не может прочитать их прослушивания."""
+    return jsonify(people=people.listing(), problem=people.handover["error"])
+
+
+@key_bp.post("/api/people")
+def add_person():
+    """Добавить пользователя Navidrome. Ключ виден только в этом ответе; у уже добавленного меняется лишь пароль, и ключа нет."""
+    body = json_body()
+    try:
+        person_id, key = people.add(body.get("username"), body.get("password"))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(id=person_id, key=key), 201 if key else 200
+
+
+@key_bp.post("/api/people/<person_id>/key")
+def replace_person_key(person_id):
+    key = people.replace_key(person_id)
+    return (jsonify(key=key), 201) if key else (jsonify(error="Пользователь не найден."), 404)
+
+
+@key_bp.delete("/api/people/<person_id>")
+def remove_person(person_id):
+    """Убрать пользователя вместе с его плейлистами. Скачанные файлы остаются."""
+    tracks = people.remove(person_id)
+    if tracks is None:
+        return jsonify(error="Пользователь не найден."), 404
+    state.cleanup_pool.submit(abandon, tracks)
+    state.queue_event.set()
     return jsonify(ok=True)

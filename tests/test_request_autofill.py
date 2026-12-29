@@ -15,9 +15,7 @@ TRACK = {"kind": "track", "artist": "Кино", "title": "Группа кров�
 
 @pytest.fixture(autouse=True)
 def reset(client):
-    autofill.current.update(error=None, caught_up=False)
-    autofill.MINE.reset()
-    autofill.REQUEST.reset()
+    autofill.listeners.clear()
 
 
 @pytest.fixture

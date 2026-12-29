@@ -167,6 +167,11 @@ progress::-webkit-progress-value{background:var(--green)}
 .settings-panel{position:sticky;top:0;flex:0 0 370px;height:100vh;overflow-y:auto;padding:26px;background:#171c19;border-left:1px solid var(--line-strong)}
 .settings-panel h3{margin:22px 0 4px;color:var(--green);font-size:13px}
 .settings-panel label{display:block;margin-top:12px}
+#people-list{list-style:none;margin:8px 0 0;padding:0}
+#people-list li{display:flex;flex-wrap:wrap;align-items:center;gap:0 10px;padding:6px 0;border-bottom:1px solid var(--line)}
+#people-list strong{flex:1;min-width:0;overflow-wrap:anywhere}
+#people-list small{flex-basis:100%;color:var(--red)}
+#people-problem{color:var(--red)}
 .settings-panel .toggle-row,.wave-autofill .toggle-row{display:flex;align-items:center;justify-content:space-between;gap:14px;color:var(--text);font-size:14px}
 
 /* Диалоги и уведомления */

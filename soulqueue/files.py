@@ -7,7 +7,7 @@ import re
 import shutil
 import threading
 
-from .config import DOWNLOAD_DESTINATION_PATH, RECENT_PLAYLIST_NAME, SLSKD_DOWNLOADS_PATH
+from .config import DOWNLOAD_DESTINATION_PATH, RECENT_PLAYLIST_NAME, SLSKD_DOWNLOADS_PATH, split_playlist
 from .db import connect, get_track, update_track
 from .playlists import append_navidrome_playlist_entry, downloads_folder, safe_playlist_folder
 
@@ -102,7 +102,7 @@ def _move_completed_file_locked(track, transfer=None):
             playlist = db.execute("SELECT name FROM recommendation_playlists WHERE id=?", (track["playlist_id"],)).fetchone()
         if playlist:
             folder_name = safe_playlist_folder(playlist["name"])
-    folder_name = folder_name or downloads_folder()
+    folder_name = folder_name or downloads_folder(split_playlist(track["playlist_id"])[1])
     relative = pathlib.PurePosixPath(folder_name, remote_parts[-1])
     destination = (destination_root / pathlib.Path(*relative.parts)).resolve()
     if not destination.is_relative_to(destination_root):

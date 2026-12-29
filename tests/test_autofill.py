@@ -14,9 +14,7 @@ HOUR = 3600
 def clean(client):
     wave.running.clear()
     routes_player.logged.clear()
-    autofill.current.update(error=None, caught_up=False, failures=0, waiting=None)
-    autofill.MINE.reset()
-    autofill.REQUEST.reset()
+    autofill.listeners.clear()
 
 
 @pytest.fixture
@@ -97,8 +95,8 @@ def test_downloads_under_way_count_until_they_get_old(plays, orders, fill, add_t
 def restart(ago=0):
     """Перезапуск сервера, после прошлого заказа прошло ago секунд."""
     save_settings({"wave_autofill_at": time.time() - ago})
-    autofill.MINE.reset()
-    autofill.current.update(failures=0, waiting=None)
+    autofill.own().mine.reset()
+    autofill.own().failures, autofill.own().waiting = 0, None
     db.init_db()
 
 
@@ -137,7 +135,7 @@ def test_orders_lost_to_connection_do_not_count(client, slskd, plays, fill, monk
             threading.Event().wait(.01)
         assert settings()["wave_autofill_portion"]
     autofill.check()
-    assert settings()["wave_autofill_tries"] == "0" and autofill.current["failures"] == 5
+    assert settings()["wave_autofill_tries"] == "0" and autofill.own().failures == 5
     assert client.get("/api/wave/config").json["autofill"]["unreachable"]
 
 

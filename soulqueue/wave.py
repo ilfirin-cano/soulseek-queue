@@ -1,4 +1,5 @@
 """«Волна»: подбор похожих треков по прослушиваниям и любимым исполнителям."""
+import contextvars
 import csv
 import io
 import json
@@ -13,14 +14,13 @@ import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from . import navidrome, playlists, portions, state, wave_sources
-from .config import FINISHED, REQUEST_PLAYLIST_ID, STATUS_GROUPS, WAVE_PLAYLIST_ID, WAVE_PLAYLISTS
-from .db import connect, save_settings, settings
+from .config import FINISHED, REQUEST_NAME, REQUEST_PLAYLIST_ID, STATUS_GROUPS, WAVE_NAME, WAVE_PLAYLIST_ID, is_wave, split_playlist
+from .db import connect, person, save_settings, settings
 from .wave_sources import LABELS, NAMES, SourceError, norm, track_key
 
 log = logging.getLogger("soulqueue")
 PLAYLIST_ID = WAVE_PLAYLIST_ID
-PLAYLIST_NAME = "Моя волна"
-REQUEST_NAME = "Волна по запросу"
+PLAYLIST_NAME = WAVE_NAME
 NEAR = 8            # от стольких лучших находок волна по запросу расходится дальше
 RECENT_SEEDS = 5    # от стольких случайных прослушанных треков подбирается половина пополнения
 OWN_SHARE = 4       # в волне по исполнителю каждая четвёртая песня его собственная
@@ -183,12 +183,12 @@ def clear_history():
         db.execute("DELETE FROM wave_history")
 
 
-navidrome_cache = {"at": 0.0, "songs": [], "error": None}
+navidrome_cache = {}   # {человек: что прочитано из Navidrome, когда и с какой ошибкой}
 
 
 def forget_navidrome():
-    navidrome_cache.update(at=0.0, songs=[], error=None)
-    navidrome.session.clear()
+    navidrome_cache.clear()
+    navidrome.sessions.clear()
     portions.lookup.update(next=0.0, error=None)
     state.navidrome_status = {"state": "wait", "error": None}
     state.navidrome_check_event.set()
@@ -198,17 +198,18 @@ def navidrome_history():
     """Самые частые, недавние и любимые песни Navidrome."""
     if not navidrome.configured():
         return []
-    age = time.time() - navidrome_cache["at"]
-    if navidrome_cache["error"] and age < 60:
-        raise RuntimeError(navidrome_cache["error"])
-    if not navidrome_cache["error"] and age < 600:
-        return navidrome_cache["songs"]
+    cached = navidrome_cache.setdefault(person.get(), {"at": 0.0, "songs": [], "error": None})
+    age = time.time() - cached["at"]
+    if cached["error"] and age < 60:
+        raise RuntimeError(cached["error"])
+    if not cached["error"] and age < 600:
+        return cached["songs"]
     try:
         songs = _read_navidrome()
     except Exception as exc:
-        navidrome_cache.update(at=time.time(), songs=[], error=str(exc))
+        cached.update(at=time.time(), songs=[], error=str(exc))
         raise
-    navidrome_cache.update(at=time.time(), songs=songs, error=None)
+    cached.update(at=time.time(), songs=songs, error=None)
     return songs
 
 
@@ -362,7 +363,9 @@ def about_text(about):
 
 
 def playlist_of(about):
-    return (REQUEST_PLAYLIST_ID, REQUEST_NAME) if about else (PLAYLIST_ID, PLAYLIST_NAME)
+    """(номер, название) плейлиста волны того, для кого идёт работа."""
+    playlist_id, name = (REQUEST_PLAYLIST_ID, REQUEST_NAME) if about else (PLAYLIST_ID, PLAYLIST_NAME)
+    return playlists.own_id(playlist_id), playlists.own_name(name)
 
 
 def starred_seeds():
@@ -649,6 +652,8 @@ def variants(key):
 
 def log_event(status, text, at=None):
     """Строка лога не от подбора: обращение по API («api») или автопополнение («auto»)."""
+    if status == "api" and person.get():
+        text = f"{playlists.own_name('Пользователь')}: {text}"
     try:
         with connect() as db:
             db.execute("INSERT INTO wave_log(at,status,text) VALUES(?,?,?)", (at or time.time(), status, text))
@@ -766,7 +771,9 @@ def _events(history):
         if name := _track_name(title):
             found.append((*name, kind, at))
     with connect() as db:
-        for row in db.execute("SELECT title,status,created,updated FROM tracks WHERE created>?", (forgotten,)):
+        for row in db.execute("SELECT title,status,created,updated,playlist_id FROM tracks WHERE created>?", (forgotten,)):
+            if split_playlist(row["playlist_id"])[1] != person.get():
+                continue
             if row["status"] in STATUS_GROUPS["not_found"] + STATUS_GROUPS["failed"]:
                 add(row["title"], "missing", row["updated"])
             elif row["status"] in FINISHED:
@@ -776,7 +783,9 @@ def _events(history):
         # У записи плейлиста важно, когда добавлен сам трек, а не когда докачался файл.
         for row in db.execute("""SELECT e.* FROM playlist_entries e LEFT JOIN tracks t ON t.id=e.track_id
                 WHERE COALESCE(t.created,e.created)>?""", (forgotten,)):
-            if row["playlist_id"] in WAVE_PLAYLISTS and not row["removed_at"]:
+            if split_playlist(row["playlist_id"])[1] != person.get():
+                continue
+            if is_wave(row["playlist_id"]) and not row["removed_at"]:
                 add(row["title"], "held")
             elif row["heard_at"]:
                 add(row["title"], "heard", row["heard_at"])
@@ -789,7 +798,7 @@ def _events(history):
 
 def _shown():
     with connect() as db:
-        return db.execute("SELECT key,artist,title,shown FROM wave_shown").fetchall()
+        return db.execute("SELECT key,artist,title,shown FROM wave_shown WHERE person=?", (person.get(),)).fetchall()
 
 
 def _limits(kind, at, now):
@@ -838,7 +847,8 @@ EXCLUSIONS_PAGE = 200
 def read_history(share):
     """(прослушивания, сколько из них из файла, почему не прочитан Navidrome). При доле 0 прослушивания не учитываются вовсе."""
     with connect() as db:
-        imported = [tuple(row) for row in db.execute("SELECT artist,title,plays,last_played FROM wave_history ORDER BY plays DESC")]
+        # Файл истории загружает владелец сервиса, и к другим он не относится.
+        imported = [] if person.get() else [tuple(row) for row in db.execute("SELECT artist,title,plays,last_played FROM wave_history ORDER BY plays DESC")]
     if not share:
         return [], len(imported), None
     try:
@@ -885,7 +895,7 @@ def exclusions(reason="", query="", offset=0):
 def forget():
     """Снова разрешить показанное и уже имеющееся. Очередь, плейлисты и файлы не меняются."""
     with connect() as db:
-        shown = db.execute("DELETE FROM wave_shown").rowcount
+        shown = db.execute("DELETE FROM wave_shown WHERE person=?", (person.get(),)).rowcount
     memory = remember([])
     save_settings({"wave_forgotten_at": time.time()})
     return {"shown": shown, "owned": len(memory.banned | memory.weights.keys())}
@@ -958,9 +968,9 @@ def remember_shown(chosen):
     now = time.time()
     with connect() as db:
         db.execute("DELETE FROM wave_shown WHERE shown<?", (now - FREE_DAYS * 86400,))
-        db.executemany("""INSERT INTO wave_shown(key,shown,artist,title) VALUES(?,?,?,?)
-            ON CONFLICT(key) DO UPDATE SET shown=excluded.shown,artist=excluded.artist,title=excluded.title""",
-                       [(key, now, item["artist"], item["title"]) for key, item in chosen])
+        db.executemany("""INSERT INTO wave_shown(key,shown,artist,title,person) VALUES(?,?,?,?,?)
+            ON CONFLICT(person,key) DO UPDATE SET shown=excluded.shown,artist=excluded.artist,title=excluded.title""",
+                       [(key, now, item["artist"], item["title"], person.get()) for key, item in chosen])
 
 
 def ask_all(seeds, source, shares, job, pools, limit):
@@ -1099,8 +1109,9 @@ def checked(limit, level, source, shares=None):
 running, running_lock, store_lock = {}, threading.Lock(), threading.Lock()
 
 
-def current_run(playlist_id=PLAYLIST_ID):
-    """Номер подбора с поиском, который идёт сейчас, или None."""
+def current_run(playlist_id=None):
+    """Номер подбора с поиском, который идёт сейчас, или None. Без playlist_id — для «Моей волны»."""
+    playlist_id = playlist_id or playlists.own_id(PLAYLIST_ID)
     drop_stuck(playlist_id)
     with running_lock:
         return running.get(playlist_id, {}).get("key")
@@ -1122,7 +1133,14 @@ def drop_stuck(playlist_id):
 
 def any_run():
     """То же для любой волны; запрошенная пользователем важнее."""
-    return current_run(REQUEST_PLAYLIST_ID) or current_run()
+    return current_run(playlists.own_id(REQUEST_PLAYLIST_ID)) or current_run()
+
+
+def abandon(playlist_ids):
+    """Прекратить подборы для этих плейлистов: после этого они уже ничего не добавят."""
+    with store_lock, running_lock:
+        for playlist_id in playlist_ids:
+            running.pop(playlist_id, None)
 
 
 def start(limit=25, level="known", source="auto", download=True, job_id=None, shares=None, about=None, recent=None,
@@ -1153,7 +1171,8 @@ def start(limit=25, level="known", source="auto", download=True, job_id=None, sh
             portions.begin(key)
         else:
             portions.reopen(key)
-        threading.Thread(target=run, args=(key, start_job(key, about), options, download, epoch, about, recent, quick, fresh), daemon=True).start()
+        # Вместе с контекстом подбор узнаёт, для кого он.
+        threading.Thread(target=contextvars.copy_context().run, args=(run, key, start_job(key, about), options, download, epoch, about, recent, quick, fresh), daemon=True).start()
     except Exception:
         finish_run(playlist_id, key)
         raise

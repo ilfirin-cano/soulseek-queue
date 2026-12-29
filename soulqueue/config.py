@@ -60,9 +60,10 @@ MAX_STALL_SECONDS = 86400
 SEARCH_LIMIT = int(os.environ.get("SEARCH_LIMIT", "34"))
 SEARCH_LIMIT_SECONDS = int(os.environ.get("SEARCH_LIMIT_SECONDS", "220"))
 WAVE_PLAYLIST_ID = "my_wave"
+WAVE_NAME = "Моя волна"
 # «Волна по запросу»: по треку, исполнителю или избранному. Каждая новая заменяет прежнюю.
 REQUEST_PLAYLIST_ID = "wave_request"
-WAVE_PLAYLISTS = (WAVE_PLAYLIST_ID, REQUEST_PLAYLIST_ID)
+REQUEST_NAME = "Волна по запросу"
 # Ключ для /api/v1; если задан, заменяет созданный в интерфейсе.
 API_ACCESS_KEY = os.environ.get("API_ACCESS_KEY", "").strip()
 AUDIO_EXTS = {".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wav", ".aiff", ".wma"}
@@ -78,6 +79,12 @@ DOWNLOAD_DESTINATION_PATH = os.environ.get("DOWNLOAD_DESTINATION_PATH", "").stri
 # Отдельные треки, которые пользователь выбрал сам: папка и плейлист, новые сверху, без автоочистки.
 DOWNLOADS_PLAYLIST_ID = "downloads"
 DOWNLOADS_PLAYLIST_NAME = "Загрузки"
+# Эти плейлисты у каждого пользователя свои: к номеру добавляется номер человека, у владельца сервиса он пустой.
+PERSONAL_PLAYLISTS = {WAVE_PLAYLIST_ID: WAVE_NAME, REQUEST_PLAYLIST_ID: REQUEST_NAME, DOWNLOADS_PLAYLIST_ID: DOWNLOADS_PLAYLIST_NAME}
+# Эти настройки тоже у каждого свои; остальные, в том числе всё о подборе, общие.
+PERSONAL_SETTINGS = (
+    "wave_forgotten_at", "wave_last_heard", "wave_autofill_tries", "wave_autofill_at", "wave_autofill_portion",
+    "wave_request_run", "wave_request_from", "wave_run", "wave_from", "wave_request_about", "wave_request_last_heard")
 RECENT_PLAYLIST_ID = "recent_tracks"
 RECENT_PLAYLIST_NAME = "Похожие на недавние прослушивания"
 # Перенос готового файла повторяется с растущей паузой, примерно в течение суток.
@@ -97,6 +104,26 @@ STATUS_GROUPS = {
     "failed": ("error", "download_error"),
 }
 FINISHED = ("downloaded", "download_error", "not_found", "error", "found")
+
+
+def personal_id(base, person):
+    """Номер личного плейлиста или имя личной настройки человека."""
+    return f"{base}-{person}" if person else base
+
+
+def split_playlist(playlist_id):
+    """(какой это плейлист, чей): у общих плейлистов человек пустой."""
+    base, _, person = str(playlist_id or "").partition("-")
+    return (base, person) if base in PERSONAL_PLAYLISTS else (playlist_id, "")
+
+
+def is_wave(playlist_id):
+    return split_playlist(playlist_id)[0] in (WAVE_PLAYLIST_ID, REQUEST_PLAYLIST_ID)
+
+
+def sql_any(column, *bases):
+    """Условие SQL: это один из личных плейлистов bases, чей бы он ни был. Только для постоянных имён из этого файла."""
+    return "(" + " OR ".join(f"{column}='{base}' OR {column} GLOB '{base}-*'" for base in bases) + ")"
 
 
 def sql_list(statuses):
