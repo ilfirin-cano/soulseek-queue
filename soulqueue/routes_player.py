@@ -149,6 +149,34 @@ def mine():
     return jsonify(result)
 
 
+@bp.put("/wave/<kind>/order")
+def reorder(kind):
+    """Запомнить порядок, в котором плеер играет волну: слушатель переставил треки в очереди."""
+    songs = json_body().get("navidrome_ids")
+    if not isinstance(songs, list) or not all(isinstance(song, str) for song in songs):
+        return jsonify(error="navidrome_ids — список номеров песен в новом порядке."), 400
+    if not (watched := autofill.watched_kind(kind)):
+        return jsonify(error="Нет такой волны: mine или request."), 404
+    changed = autofill.reorder(watched, songs[:1000])
+    if changed:
+        wave.log_event("api", f"PUT /api/v1/wave/{kind}/order → {watched.name}: порядок треков изменён")
+    return jsonify(changed=changed)
+
+
+@bp.delete("/wave/<kind>/tracks/<song_id>")
+def remove_track(kind, song_id):
+    """Убрать один трек из плейлиста волны. Файл остаётся, а повторная просьба ничего не меняет."""
+    if not (watched := autofill.watched_kind(kind)):
+        return jsonify(error="Нет такой волны: mine или request."), 404
+    try:
+        title = autofill.remove(watched, song_id)
+    except RuntimeError as exc:
+        return jsonify(error=str(exc)), 502
+    if title:
+        wave.log_event("api", f"DELETE /api/v1/wave/{kind}/tracks → {watched.name}: убран {title}"[:600])
+    return jsonify(removed=bool(title))
+
+
 @bp.get("/waves")
 def waves():
     """Какие бывают волны и как они настроены: новая волна появляется в плеере без его обновления."""

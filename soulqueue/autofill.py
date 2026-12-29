@@ -283,6 +283,60 @@ def shared_portion():
     return MINE.id if left > STRAGGLERS else None
 
 
+def songs_of(entries, search=False):
+    """Номера песен Navidrome для записей плейлиста: {путь: номер}. search — спросить Navidrome о тех, чей номер ещё не известен."""
+    with connect() as db:
+        known = dict(db.execute("SELECT path,navidrome_id FROM wave_portion_items WHERE navidrome_id IS NOT NULL ORDER BY id").fetchall())
+    songs = {entry["path"]: known[entry["path"]] for entry in entries if entry["path"] in known}
+    unknown = {entry["path"]: entry["title"] for entry in entries if entry["path"] not in songs}
+    if search and unknown and navidrome.configured():
+        songs.update(navidrome.songs_by_path(unknown))
+    return songs
+
+
+def watched_kind(kind):
+    """Плейлист волны по названию из адреса: mine или request."""
+    if kind == "request":
+        current_request()
+    return {"mine": MINE, "request": REQUEST}.get(kind)
+
+
+def reorder(watched, song_ids):
+    """Поставить треки волны в порядок очереди плеера. Остальные остаются на своих местах. Вернуть, изменилось ли что-нибудь.
+
+    По порядку плейлиста сервис судит, что пролистали: переставленный вперёд трек не должен делать пролистанными те, что за ним.
+    """
+    with playlists.playlist_sync_lock:
+        entries = playlists._playlist_entries(watched.playlist_id)
+        by_song = {song: path for path, song in songs_of(entries).items()}
+        by_path = {entry["path"]: entry for entry in entries}
+        moved = [by_path[by_song[song]] for song in dict.fromkeys(song_ids) if song in by_song]
+        places = sorted(entry["position"] for entry in moved)
+        changes = [(place, entry["id"]) for place, entry in zip(places, moved) if place != entry["position"]]
+        if changes:
+            with connect() as db:
+                db.executemany("UPDATE playlist_entries SET position=? WHERE id=?", changes)
+    if changes:
+        playlists.sync_navidrome_playlist()
+    return bool(changes)
+
+
+def remove(watched, song_id):
+    """Убрать трек из плейлиста волны по просьбе слушателя. Он считается пролистанным, файл остаётся. Вернуть название или None."""
+    entries = playlists._playlist_entries(watched.playlist_id)
+    songs = songs_of(entries)
+    if song_id not in songs.values():
+        songs = songs_of(entries, search=True)
+    found = [entry for entry in entries if songs.get(entry["path"]) == song_id]
+    if not found:
+        return None
+    ids = [entry["id"] for entry in found]
+    playlists.hide_entries(ids, set(ids))
+    if watched is REQUEST:
+        portions.hide(watched.run, [entry["path"] for entry in found])
+    return found[0]["title"]
+
+
 def started_over(portion_id):
     """Плеер начал «Мою волну» заново: её первая порция заменяет заказ автопополнения."""
     MINE.id, MINE.at = portion_id, time.time()
@@ -292,8 +346,8 @@ def started_over(portion_id):
 def mine():
     """«Моя волна» для плеера: готовые треки и то, что уже подобрано, но ещё не скачано."""
     entries = playlists._playlist_entries(MINE.playlist_id)
+    songs = songs_of(entries)
     with connect() as db:
-        songs = dict(db.execute("SELECT path,navidrome_id FROM wave_portion_items WHERE navidrome_id IS NOT NULL ORDER BY id").fetchall())
         # Порции автопополнения плеер не заказывал, поэтому незаконченные ищутся здесь.
         ids = [row[0] for row in db.execute(f"""SELECT p.portion_id FROM wave_portion_items p JOIN tracks t ON t.id=p.track_id
             WHERE t.playlist_id=? AND t.created>=? AND p.gone=0 AND p.navidrome_id IS NULL

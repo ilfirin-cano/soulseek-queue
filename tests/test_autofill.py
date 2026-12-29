@@ -378,3 +378,38 @@ def test_unused_addresses_are_gone(client):
         assert client.get(path).status_code == 404
     assert client.get("/api/control").status_code == 405
     assert settings()["wave_autofill"] == "true"
+
+
+@pytest.fixture
+def songs(fill):
+    """Восемь треков «Моей волны», номера песен которых известны: s0…s7."""
+    fill(8)
+    with connect() as conn:
+        conn.executemany("INSERT INTO wave_portion_items(portion_id,artist,title,source,path,navidrome_id) VALUES('p','А','Б','',?,?)",
+                         [(f"Моя волна/{n}.mp3", f"s{n}") for n in range(8)])
+
+
+def test_moved_track_does_not_make_the_rest_skipped(client, plays, orders, songs, base):
+    headers = {"X-API-Key": client.post("/api/access-key").json["key"]}
+    put = lambda ids, kind="mine": client.put(f"/api/v1/wave/{kind}/order", json={"navidrome_ids": ids}, headers=headers)  # noqa: E731
+    assert put(["s0", "s1", "s2", "s7", "чужой", "s3", "s4", "s5", "s6", "s7"]).json == {"changed": True}
+    assert listed(base) == ["0", "1", "2", "7", "3", "4", "5", "6"]
+    assert put(["s2", "s7", "s3"]).json == {"changed": False}
+    assert put("s1").status_code == 400 and put([], "other").status_code == 404
+    start = time.time() - 3 * HOUR
+    plays.update({f"{n}.mp3": start + at * 200 for at, n in enumerate((0, 1, 2, 7))})
+    autofill.check()
+    assert listed(base) == ["3", "4", "5", "6"]
+
+
+def test_track_is_removed_from_the_wave_only(client, plays, orders, songs, base, monkeypatch):
+    headers = {"X-API-Key": client.post("/api/access-key").json["key"]}
+    drop = lambda song: client.delete(f"/api/v1/wave/mine/tracks/{song}", headers=headers)  # noqa: E731
+    assert drop("s3").json == {"removed": True}
+    monkeypatch.setattr(navidrome, "songs_by_path", lambda paths: {})
+    assert drop("s3").json == {"removed": False}
+    assert "3" not in listed(base) and (base / "playlists/Моя волна/3.mp3").is_file()
+    assert "s3" not in [item["navidrome_id"] for item in client.get("/api/v1/wave/mine", headers=headers).json["tracks"]]
+    with connect() as conn:
+        assert conn.execute("SELECT skipped_at FROM playlist_entries WHERE title='Группа 3 - Песня'").fetchone()[0]
+    assert client.delete("/api/v1/wave/mine/tracks/s4").status_code == 401
