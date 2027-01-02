@@ -373,6 +373,7 @@ $('#settings-open').onclick = event => {
     settingsForm.elements.api_key.placeholder = values.api_key_set ? 'Сохранён · введите новый для замены' : 'Не задан';
     await loadNavidrome();
     await loadAccessKey();
+    await loadAppBuild();
     await loadPeople();
     toggleSettings(true);
     settingsForm.elements.slskd_url.focus();
@@ -446,6 +447,27 @@ $('#access-key-delete').onclick = event => {
     await loadAccessKey();
   });
 };
+/* Сборка плеера, которую сервис отдаёт телефону */
+let appBuildTimer;
+function showAppBuild({enabled, latest, downloading, percent, problem, checked}) {
+  clearTimeout(appBuildTimer);
+  $('#app-build').hidden = !enabled;
+  const when = checked && new Date(checked * 1000).toLocaleString('ru', {day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit'});
+  $('#app-build-state').textContent = [
+    latest ? `На сервисе сборка ${latest.build} (версия ${latest.version}, ${formatSize(latest.size)}).` : 'Файла на сервисе пока нет.',
+    downloading ? `Скачивается новая: ${percent}%.` : when ? `Проверено ${when}.` : '',
+  ].filter(Boolean).join(' ');
+  $('#app-build-problem').hidden = !problem;
+  $('#app-build-problem').textContent = problem || '';
+  $('#app-build-links').hidden = !latest;
+  if (latest) {
+    $('#app-build-file').href = `/api/app/${latest.build}.apk`;
+    $('#app-build-page').href = latest.page;
+  }
+  if (downloading) appBuildTimer = setTimeout(() => settingsPanel.hidden || loadAppBuild().catch(() => {}), 1500);
+}
+const loadAppBuild = async () => showAppBuild(await api('/api/app'));
+$('#app-build-check').onclick = event => act(event.currentTarget, async () => showAppBuild(await api('/api/app/check', {method: 'POST'})));
 /* Другие пользователи со своими волнами */
 async function loadPeople({username = '', key = ''} = {}) {
   const {people, problem} = await api('/api/people');

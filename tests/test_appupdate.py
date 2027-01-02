@@ -87,5 +87,17 @@ def test_github_is_asked_once_a_minute_and_its_refusal_is_told(github, ask):
     assert github["asked"] == 1
     github["status"] = 403
     answer = ask().json
-    assert answer == {"latest": None, "downloading": False, "problem": answer["problem"]} and "GitHub" in answer["problem"]
+    assert answer["latest"] is None and not answer["downloading"] and "GitHub" in answer["problem"]
     assert time.time() - appupdate.checked_at > 60  # Неудача не мешает сразу попробовать снова.
+
+
+def test_settings_show_the_build_without_asking_github(client, github):
+    assert client.get("/api/app").json["latest"] is None and github["asked"] == 0
+    github["releases"] = [release(19)]
+    client.post("/api/app/check")
+    appupdate.download.join(5)
+    answer = client.get("/api/app").json
+    assert answer["enabled"] and answer["latest"]["build"] == 19 and answer["checked"] and answer["percent"] is None
+    assert client.get("/api/app/19.apk").data == APK
+    client.post("/api/app/check")
+    assert github["asked"] == 2

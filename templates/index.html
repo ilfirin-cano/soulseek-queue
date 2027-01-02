@@ -17,7 +17,7 @@
         <span class="connection" id="connection-navidrome">Navidrome</span>
         <span class="connection" id="connection-search">Поиск</span>
       </div>
-      <span class="version-label">v0.0.39</span>
+      <span class="version-label">v0.0.40</span>
       <button class="icon-button" id="settings-open" aria-label="Настройки" aria-expanded="false" aria-controls="settings-panel" title="Настройки">⚙</button>
     </div>
   </header>
@@ -274,6 +274,13 @@
     <p class="form-note">С этим ключом плеер обращается к <code>/api/v1</code>. Веб-интерфейс работает без ключа.</p>
     <button class="primary full" type="button" id="access-key-create"></button>
     <button class="text-button" type="button" id="access-key-delete" hidden>Удалить ключ</button>
+  </section>
+  <section id="app-build">
+    <h3>Обновление плеера</h3>
+    <p class="form-note" id="app-build-state" role="status"></p>
+    <p class="form-note" id="app-build-problem" hidden></p>
+    <p class="form-note" id="app-build-links" hidden><a id="app-build-file" download>Скачать APK</a> · <a id="app-build-page" target="_blank" rel="noopener">Страница на GitHub</a></p>
+    <button class="primary full" type="button" id="app-build-check">Проверить сейчас</button>
   </section>
   <form id="people-form">
     <h3>Другие пользователи</h3>

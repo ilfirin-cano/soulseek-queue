@@ -20,6 +20,7 @@ FRESH_SECONDS = 60     # чаще GitHub не спрашивается, скол
 TIMEOUT = (5, 8)       # плеер ждёт ответа 15 секунд
 check_lock = threading.Lock()
 checked_at, problem, download = 0.0, None, None
+percent = 0            # сколько скачано, пока идёт загрузка
 
 
 def described(name):
@@ -55,7 +56,7 @@ def newest_release():
 
 def fetch(asset):
     """Скачать сборку и только после сверки размера и контрольной суммы показать её плееру."""
-    global problem
+    global problem, percent
     target = FOLDER / asset["name"]
     part = target.with_suffix(".part")
     try:
@@ -67,6 +68,7 @@ def fetch(asset):
                 file.write(chunk)
                 digest.update(chunk)
                 size += len(chunk)
+                percent = min(99, size * 100 // max(1, asset["size"]))
         if size != asset["size"] or asset.get("digest") not in (None, f"sha256:{digest.hexdigest()}"):
             raise RuntimeError("файл скачался с ошибкой")
         part.replace(target)
@@ -80,11 +82,11 @@ def fetch(asset):
         log.warning("App build download failed: %s", exc)
 
 
-def check():
-    """Узнать о новой сборке и начать её скачивать, не дожидаясь конца."""
-    global checked_at, problem, download
+def check(force=False):
+    """Узнать о новой сборке и начать её скачивать, не дожидаясь конца. force — даже если только что спрашивали."""
+    global checked_at, problem, download, percent
     with check_lock:
-        if not APP_REPOSITORY or downloading() or time.time() - checked_at < FRESH_SECONDS:
+        if not APP_REPOSITORY or downloading() or (not force and time.time() - checked_at < FRESH_SECONDS):
             return
         try:
             asset, have = newest_release(), latest()
@@ -94,6 +96,7 @@ def check():
             log.warning("App build check failed: %s", exc)
             return
         if asset and (not have or described(asset["name"])["build"] > have["build"]):
+            percent = 0
             download = threading.Thread(target=fetch, args=(asset,), daemon=True, name="app-download")
             download.start()
 
@@ -105,7 +108,8 @@ def downloading():
 def state():
     # Сначала загрузка, потом файл: иначе закончившаяся между ними осталась бы незамеченной.
     busy = downloading()
-    return {"latest": latest(), "downloading": busy, "problem": problem}
+    return {"latest": latest(), "downloading": busy, "percent": percent if busy else None,
+            "problem": problem, "checked": checked_at or None}
 
 
 def monitor():

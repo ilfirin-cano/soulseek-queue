@@ -6,7 +6,7 @@ import time
 from flask import Blueprint, jsonify, request, send_file
 
 from . import appupdate, autofill, catalog, navidrome, people, portions, prefs, singles, state, wave, waves
-from .config import API_ACCESS_KEY
+from .config import API_ACCESS_KEY, APP_REPOSITORY
 from .db import person, save_settings, settings
 from .routes_queue import abandon, json_body
 
@@ -309,11 +309,32 @@ def app_build():
 
 @bp.get("/app/<int:build>.apk")
 def app_file(build):
+    wave.log_event("api", f"GET /api/v1/app/{build}.apk · телефон скачивает сборку")
+    return send_app(build)
+
+
+def send_app(build):
     path = appupdate.apk(build)
     if not path:
         return jsonify(error="Этой сборки уже нет, проверьте обновления ещё раз."), 404
-    wave.log_event("api", f"GET /api/v1/app/{build}.apk · телефон скачивает сборку")
     return send_file(path, mimetype="application/vnd.android.package-archive", as_attachment=True, download_name=path.name)
+
+
+@key_bp.get("/api/app")
+def app_state():
+    """То же для веб-интерфейса, но без обращения к GitHub."""
+    return jsonify(enabled=bool(APP_REPOSITORY), **appupdate.state())
+
+
+@key_bp.post("/api/app/check")
+def app_check():
+    appupdate.check(force=True)
+    return app_state()
+
+
+@key_bp.get("/api/app/<int:build>.apk")
+def app_download(build):
+    return send_app(build)
 
 
 @key_bp.get("/api/access-key")
