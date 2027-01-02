@@ -3,8 +3,8 @@ import threading
 
 import pytest
 
-from soulqueue import navidrome, playlists, searches, wave, wave_sources as sources
-from soulqueue.db import connect, get_track, settings
+from soulqueue import navidrome, playlists, searches, wave, wave_sources as sources, waves
+from soulqueue.db import connect, get_track
 from test_wave import answers, ask, clean, finished, pause, song  # noqa: F401
 
 TRACK = {"kind": "track", "artist": "Кино", "title": "Группа крови"}
@@ -101,7 +101,7 @@ def put(base, name):
     return f"Волна по запросу/{name}"
 
 
-def test_new_request_replaces_previous(client, world, base):
+def test_wave_started_over_replaces_its_tracks(client, world, base):
     def start(artist):
         job = client.post("/api/wave/start", json={"about": {"kind": "artist", "artist": artist}, "limit": 4, "source": "yandex"}).json["job"]
         finished(client, job)
@@ -117,7 +117,7 @@ def test_new_request_replaces_previous(client, world, base):
     playlists.append_navidrome_playlist_entry(get_track(done), put(base, "done.mp3"))
     m3u = base / "playlists" / "Волна по запросу.m3u"
     assert "done.mp3" in m3u.read_text(encoding="utf-8-sig")
-    left = start("Алиса")
+    left = start("Кино")
     assert left[:2] == [done, late] and len(left) == 6  # Не начатые треки прежней волны ушли из очереди.
     playlists.append_navidrome_playlist_entry(get_track(late), put(base, "late.mp3"))
     playlists.append_navidrome_playlist_entry(get_track(left[2]), put(base, "new.mp3"))
@@ -134,10 +134,10 @@ def test_picked_by_hand_is_added_to_the_same_request(client, world):
     assert send(result["items"][:2]) == send(result["items"][2:5]) == 201
     assert len(client.get("/api/tracks").json) == 5
     assert send(result["items"][5:], run="j2") == 201
-    assert len(client.get("/api/tracks").json) == 3 and settings()["wave_request_run"] == "j2"
+    assert len(client.get("/api/tracks").json) == 3 and waves.latest().run == "j2"
 
 
-def test_other_request_supersedes_running_one(client, monkeypatch):
+def test_other_request_does_not_disturb_running_one(client, monkeypatch):
     gate = threading.Event()
 
     def similar(source, artist, title, pick):
@@ -154,7 +154,7 @@ def test_other_request_supersedes_running_one(client, monkeypatch):
     gate.set()
     finished(client, old["job"])
     rows = client.get("/api/tracks").json
-    assert len(rows) == 4 and all(row["title"].startswith("Алиса>") for row in rows)
+    assert sorted(row["title"][:5] for row in rows) == ["Алиса"] * 4 + ["Кино>"] * 4
     assert wave.any_run() is None
 
 

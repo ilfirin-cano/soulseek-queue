@@ -8,7 +8,7 @@ import requests
 
 from . import state
 from .config import (DOWNLOAD_DESTINATION_PATH, DOWNLOADING, FINISHED, MAX_MOVE_ATTEMPTS, SLSKD_DOWNLOADS_PATH,
-                     REQUEST_PLAYLIST_ID, WAVE_PLAYLIST_ID, is_wave, sql_any, sql_list)
+                     is_wave, sql_list, sql_waves)
 from .db import connect, get_track, settings, update_track
 from .files import find_completed_file, move_completed_file
 from .matching import download_seconds, is_lossless, quick_file, quick_options, spare_file
@@ -153,7 +153,7 @@ def release_held():
     """Начать придержанные скачивания, когда освободилось место или первые треки готовы."""
     with connect() as db:
         held = db.execute(f"""SELECT id FROM tracks WHERE status='found' AND download_enabled=1
-            AND {sql_any("playlist_id", WAVE_PLAYLIST_ID, REQUEST_PLAYLIST_ID)} ORDER BY updated""").fetchall()
+            AND {sql_waves("playlist_id")} ORDER BY updated""").fetchall()
     for row in held:
         start_download(row["id"])
 

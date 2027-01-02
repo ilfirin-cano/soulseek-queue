@@ -5,7 +5,7 @@ import random
 import pytest
 import requests
 
-from soulqueue import lastfm, navidrome, playlists, wave, wave_sources as sources
+from soulqueue import lastfm, navidrome, wave, wave_sources as sources, waves
 from soulqueue.db import connect, save_settings
 from test_wave import answers, ask, clean, finished, song  # noqa: F401
 from test_wave_request import starred
@@ -127,7 +127,7 @@ def test_lastfm_answers(monkeypatch):
 def test_continuation_goes_from_loved_songs_only(client, answers):  # noqa: F811
     heard(client, Кино=7)
     answers["youtube"] = [song(f"Группа {n}", "Песня") for n in range(30)]
-    key = finished(client, client.post("/api/wave/start", json={"about": PRECISE, "limit": 5}).json["job"]) and playlists.request_wave()[0]
+    key = finished(client, client.post("/api/wave/start", json={"about": PRECISE, "limit": 5}).json["job"]) and waves.latest().run
     job = wave.Job(PRECISE)
     result = wave.recommend(5, about=PRECISE, job=job, recent=[("Прослушанная", "Песня")])
     assert key and result["seeds"] == ["Кино — Песня"] and len(result["items"]) == 5

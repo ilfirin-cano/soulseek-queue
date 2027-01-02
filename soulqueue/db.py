@@ -1,12 +1,13 @@
 """SQLite: схема, миграции, настройки и запись состояния треков."""
 import contextlib
 import contextvars
+import json
 import os
 import sqlite3
 import time
 
 from . import config
-from .config import DEFAULTS, PERSONAL_SETTINGS, RUNNING_SEARCHES, personal_id, sql_list
+from .config import DEFAULTS, LASTING, PERSONAL_SETTINGS, REQUEST_PLAYLIST_ID, RUNNING_SEARCHES, personal_id, sql_list
 
 SCHEMA_VERSION = 4
 # Для кого сейчас идёт работа: номер человека, у владельца сервиса он пустой. Новый поток начинает с владельца.
@@ -90,6 +91,8 @@ def init_db():
             key TEXT PRIMARY KEY, artist TEXT NOT NULL, title TEXT NOT NULL,
             plays INTEGER NOT NULL, last_played REAL NOT NULL)""")
         _init_shown(db)
+        db.execute("""CREATE TABLE IF NOT EXISTS waves (
+            playlist_id TEXT PRIMARY KEY, run TEXT NOT NULL, begun REAL NOT NULL, heard REAL NOT NULL, about TEXT NOT NULL DEFAULT '')""")
         # Остальные пользователи. Владелец сервиса здесь не записан: его вход и ключ лежат в настройках.
         db.execute("""CREATE TABLE IF NOT EXISTS people (
             id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, password TEXT NOT NULL,
@@ -125,6 +128,7 @@ def init_db():
             FROM settings WHERE key='wave_history_seeds')
             WHERE key='wave_history_share' AND EXISTS(SELECT 1 FROM settings WHERE key='wave_history_seeds')""")
         db.execute("DELETE FROM settings WHERE key='wave_history_seeds'")
+        _split_requests(db)
         if version in (1, 2):
             _restore_first_wave(db)
         if version < SCHEMA_VERSION:
@@ -144,6 +148,31 @@ def _init_shown(db):
         names = "artist,title" if "artist" in existing else "NULL,NULL"
         db.execute(f"INSERT INTO wave_shown(key,shown,artist,title) SELECT key,shown,{names} FROM wave_shown_old")
         db.execute("DROP TABLE wave_shown_old")
+
+
+def _split_requests(db):
+    """До версии 0.0.37 все волны по запросу делили один плейлист. Последняя остаётся со своими треками и занимает первое место."""
+    saved = {row["key"]: row["value"] for row in db.execute("SELECT key,value FROM settings WHERE key GLOB 'wave_request_*'")}
+    for key, run in saved.items():
+        name, _, owner = key.partition("-")
+        if name != "wave_request_run" or not run:
+            continue
+        begun, heard, about = (saved.get(personal_id(f"wave_request_{part}", owner)) for part in ("from", "last_heard", "about"))
+        place = personal_id(REQUEST_PLAYLIST_ID, owner)
+        try:
+            kind = (json.loads(about or "null") or {}).get("kind")
+        except (ValueError, AttributeError):
+            kind = about = None
+        if kind in LASTING:
+            # У этой волны теперь свой постоянный плейлист.
+            lasting = personal_id(LASTING[kind][0], owner)
+            for table, column in (("recommendation_playlists", "id"), ("recommendation_items", "playlist_id"),
+                                  ("playlist_entries", "playlist_id"), ("tracks", "playlist_id")):
+                db.execute(f"UPDATE {table} SET {column}=? WHERE {column}=?", (lasting, place))
+            place = lasting
+        db.execute("INSERT OR IGNORE INTO waves(playlist_id,run,begun,heard,about) VALUES(?,?,?,?,?)",
+                   (place, run, float(begun or 0), float(heard or 0), about or ""))
+    db.execute("DELETE FROM settings WHERE key GLOB 'wave_request_*'")
 
 
 def _init_wave_log(db):

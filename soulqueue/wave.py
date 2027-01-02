@@ -13,8 +13,8 @@ import typing
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
-from . import navidrome, playlists, portions, state, wave_sources
-from .config import FINISHED, REQUEST_NAME, REQUEST_PLAYLIST_ID, STATUS_GROUPS, WAVE_NAME, WAVE_PLAYLIST_ID, is_wave, split_playlist
+from . import navidrome, playlists, portions, state, wave_sources, waves
+from .config import FINISHED, REQUESTS, STATUS_GROUPS, WAVE_NAME, WAVE_PLAYLIST_ID, is_request, split_playlist
 from .db import connect, person, save_settings, settings
 from .wave_sources import LABELS, NAMES, SourceError, norm, track_key
 
@@ -362,10 +362,24 @@ def about_text(about):
     return f"Волна по «{label((about['artist'], about['title']))}»" if kind.asks else f"Волна «{kind.title}»"
 
 
+def name_of(playlist_id):
+    """Название плейлиста волны того, для кого идёт работа."""
+    return playlists.own_name(REQUESTS.get(split_playlist(playlist_id)[0], PLAYLIST_NAME))
+
+
 def playlist_of(about):
-    """(номер, название) плейлиста волны того, для кого идёт работа."""
-    playlist_id, name = (REQUEST_PLAYLIST_ID, REQUEST_NAME) if about else (PLAYLIST_ID, PLAYLIST_NAME)
-    return playlists.own_id(playlist_id), playlists.own_name(name)
+    """(номер, название) плейлиста, который достанется волне о about у того, для кого идёт работа."""
+    if about:
+        with running_lock:
+            playlist_id = place_for(about)
+    else:
+        playlist_id = playlists.own_id(PLAYLIST_ID)
+    return playlist_id, name_of(playlist_id)
+
+
+def place_for(about):
+    """Вызывается под running_lock: волны, которые подбираются, но ещё ничего не прислали, тоже занимают места."""
+    return waves.choose(about, {playlist_id: one["about"] for playlist_id, one in running.items()})
 
 
 def starred_seeds():
@@ -445,8 +459,8 @@ class Memory(typing.NamedTuple):
 class Job:
     """Ход одного подбора: что делается сейчас, что уже сделано и что ответил каждый источник."""
 
-    def __init__(self, about=None):
-        self.playlist_id = playlist_of(about)[0]
+    def __init__(self, about=None, playlist_id=None):
+        self.playlist_id = playlist_id or playlist_of(about)[0]
         self.lock, self.started, self.stage = threading.Lock(), time.monotonic(), "Начинаю"
         self.log, self.active = [], {}
         # Строки подробного лога, ещё не записанные в базу.
@@ -625,17 +639,24 @@ LOG_PAGE = 500          # столько строк постоянного ло�
 FULL_LOG = 3000         # столько последних строк подробного: он перечитывается целиком, а очередь бывает длинной
 
 
-def start_job(key, about=None):
+def start_job(key, about=None, playlist_id=None):
     """Новый подбор. Подробный лог начинается заново, постоянный продолжается."""
     global latest
     clear_log()
-    job = latest = Job(about)
+    job = latest = Job(about, playlist_id)
     if key:
         with jobs_lock:
             jobs[key] = job
             while len(jobs) > 20:
                 jobs.pop(next(iter(jobs)))
     return job
+
+
+def place_of(key):
+    """Плейлист, в который складывает треки подбор key, или None, если подбор уже забыт."""
+    with jobs_lock:
+        job = jobs.get(key)
+    return job.playlist_id if job else None
 
 
 def progress(key):
@@ -759,11 +780,14 @@ def _track_name(title):
     return tuple(parts) if len(parts) == 2 else None
 
 
-def _events(history):
-    """Всё, что мешает треку вернуться: (исполнитель, название, причина, когда случилось).
+def _events(history, playlist_id=None):
+    """Всё, что мешает треку вернуться в волну этого плейлиста: (исполнитель, название, причина, когда случилось).
 
-    Причина held действует, пока трек лежит в плейлисте волны или в очереди, остальные — см. RETURN_DAYS.
+    Причина held действует, пока трек лежит в «Моей волне», в самой этой волне или в очереди, остальные — см. RETURN_DAYS.
+    Трек из другой волны по запросу придержан, только пока её слушают: таких волн несколько, и давно забытая
+    не должна запрещать свои треки всем остальным.
     """
+    active = {one.playlist_id: one.active for one in waves.listing()}
     forgotten = float(settings()["wave_forgotten_at"])
     found = [(row[0], row[1], "heard", row[3]) for row in history]
 
@@ -785,14 +809,16 @@ def _events(history):
                 WHERE COALESCE(t.created,e.created)>?""", (forgotten,)):
             if split_playlist(row["playlist_id"])[1] != person.get():
                 continue
-            if is_wave(row["playlist_id"]) and not row["removed_at"]:
+            requested = is_request(row["playlist_id"]) and row["playlist_id"] != playlist_id
+            if not row["removed_at"] and (row["playlist_id"] == playlist_id or split_playlist(row["playlist_id"])[0] == PLAYLIST_ID):
                 add(row["title"], "held")
             elif row["heard_at"]:
                 add(row["title"], "heard", row["heard_at"])
             elif row["skipped_at"]:
                 add(row["title"], "skipped", row["skipped_at"])
             else:
-                add(row["title"], "unheard", max(row["created"], row["removed_at"] or 0))
+                at = row["removed_at"] or (active.get(row["playlist_id"], 0) if requested else 0)
+                add(row["title"], "unheard", max(row["created"], at))
     return found
 
 
@@ -819,10 +845,10 @@ def _limits(kind, at, now):
     return ("early" if days < wait_days else "lowered"), weight
 
 
-def remember(history):
+def remember(history, playlist_id=None):
     """Memory о прослушанном, скачанном и показанном. Любой трек когда-нибудь возвращается: сначала с пониженной оценкой."""
     now, banned, early, weights, familiar = time.time(), set(), {}, {}, set()
-    events = [(track_key(artist, title), kind, at) for artist, title, kind, at in _events(history)]
+    events = [(track_key(artist, title), kind, at) for artist, title, kind, at in _events(history, playlist_id)]
     for key, kind, at in events + [(row["key"], "shown", row["shown"]) for row in _shown()]:
         if kind == "heard":
             familiar.add(key)
@@ -839,7 +865,7 @@ def remember(history):
 
 
 # Почему трек придержан, в порядке показа.
-REASONS = {"held": "В плейлисте волны или в очереди", "shown": "Показан в подборе", "missing": "Не найден или не скачался",
+REASONS = {"held": "В «Моей волне» или в очереди", "shown": "Показан в подборе", "missing": "Не найден или не скачался",
            "unheard": "Скачан, но не прослушан", "heard": "Прослушан", "skipped": "Пролистан"}
 EXCLUSIONS_PAGE = 200
 
@@ -1132,8 +1158,10 @@ def drop_stuck(playlist_id):
 
 
 def any_run():
-    """То же для любой волны; запрошенная пользователем важнее."""
-    return current_run(playlists.own_id(REQUEST_PLAYLIST_ID)) or current_run()
+    """То же для любой волны; запрошенная пользователем важнее, а из них — начатая последней."""
+    with running_lock:
+        found = [playlist_id for playlist_id in running if is_request(playlist_id) and split_playlist(playlist_id)[1] == person.get()]
+    return next(filter(None, map(current_run, reversed(found))), None) or current_run()
 
 
 def abandon(playlist_ids):
@@ -1148,7 +1176,7 @@ def start(limit=25, level="known", source="auto", download=True, job_id=None, sh
     """Подбирать в фоне и сразу отправлять найденное в очередь. Вернуть (номер, новый ли это подбор).
 
     Повторная команда во время подбора не запускает второй: плеер может прислать её несколько раз.
-    Волна о другом треке или исполнителе заменяет ту, что ещё подбирается.
+    У каждой волны по запросу свой плейлист, и подбираются они независимо.
     recent — это продолжение волны job_id о about, а в нём прослушанные из неё треки. Ни одну волну оно не заменяет,
     а новый заказ прекращает его, даже если он о том же.
     fresh — начать «Мою волну» заново: прежние треки уходят из плейлиста, когда готовы первые новые.
@@ -1156,14 +1184,16 @@ def start(limit=25, level="known", source="auto", download=True, job_id=None, sh
     quick — сколько первых треков взять из первых ответов; 0 — музыка ещё играет, и можно дождаться всех.
     """
     options, about = checked(limit, level, source, shares), checked_about(about)
-    playlist_id = playlist_of(about)[0]
     key = job_id or uuid.uuid4().hex
-    drop_stuck(playlist_id)
+    for playlist_id in list(running):
+        drop_stuck(playlist_id)
     with running_lock:
+        playlist_id = place_for(about) if about else playlists.own_id(PLAYLIST_ID)
         before = running.get(playlist_id)
         if before and (recent is not None or before["about"] == about and not before["refill"] and before.get("fresh", False) >= fresh):
             return before["key"], False
         running[playlist_id] = {"key": key, "about": about, "refill": recent is not None, "fresh": fresh, "at": time.monotonic()}
+        running[playlist_id] = running.pop(playlist_id)   # Начатый последним стоит последним.
     try:
         with state.lock:
             epoch = state.stop_epoch
@@ -1172,7 +1202,7 @@ def start(limit=25, level="known", source="auto", download=True, job_id=None, sh
         else:
             portions.reopen(key)
         # Вместе с контекстом подбор узнаёт, для кого он.
-        threading.Thread(target=contextvars.copy_context().run, args=(run, key, start_job(key, about), options, download, epoch, about, recent, quick, fresh), daemon=True).start()
+        threading.Thread(target=contextvars.copy_context().run, args=(run, key, start_job(key, about, playlist_id), options, download, epoch, about, recent, quick, fresh), daemon=True).start()
     except Exception:
         finish_run(playlist_id, key)
         raise
@@ -1186,7 +1216,8 @@ def finish_run(playlist_id, key):
 
 
 def run(key, job, options, download, epoch, about=None, recent=None, quick=QUICK, fresh=False):
-    batch, (playlist_id, title) = (str(uuid.uuid4()), time.time()), playlist_of(about)
+    batch, playlist_id = (str(uuid.uuid4()), time.time()), job.playlist_id
+    title = name_of(playlist_id)
 
     def send(items):
         # Проверка и запись вместе: иначе прежняя волна могла бы дописать треки в уже начатую новую.
@@ -1194,19 +1225,22 @@ def run(key, job, options, download, epoch, about=None, recent=None, quick=QUICK
             with state.lock:
                 stopped = state.stop_epoch != epoch
             # Выбранное вручную тоже начинает волну заново, но подбором не числится.
-            replaced = current_run(playlist_id) != key or recent is not None and settings()["wave_request_run"] != key
+            saved = waves.get(playlist_id)
+            replaced = current_run(playlist_id) != key or recent is not None and not (saved and saved.run == key)
             if stopped or replaced:
                 job.note("Поиск остановлен, подбор прекращён" if stopped else "Начата другая волна, этот подбор прекращён")
                 return False
             items = [described(item) for item in items]
             if about:
-                playlists.start_request(key, batch[1], about)
+                playlists.start_request(playlist_id, key, batch[1], about)
             elif fresh:
                 playlists.start_over(key, batch[1])
             name = playlists.unique_playlist_name(title, playlist_id)
             # Плейлист хранит весь текущий список, поэтому каждый раз записывается вместе с уже переданным.
             stored = playlists.store_recommendation_playlist([*job.items, *items], playlist_id, name, "wave")
             playlists.order_again(stored[-len(items):])
+            if about:
+                playlists.take_saved(playlist_id, stored[-len(items):])
             playlists.queue_recommendations(stored[-len(items):], download=download, batch=batch)
             portions.add(key, stored[-len(items):])
         with job.lock:
@@ -1430,7 +1464,7 @@ def recommend(limit=25, level="known", source="auto", shares=None, job_id=None, 
             down.pop(source, None)
     if about:
         job.note(about_text(about))
-    job.memory, job.familiar_limit = remember(history), max(1, limit // FAMILIAR)
+    job.memory, job.familiar_limit = remember(history, job.playlist_id), max(1, limit // FAMILIAR)
     keys, shown = job.memory.banned, job.memory.early
     try:
         seeds, known, own = kind.start(Ask(about, history, share, source, shares, level, goal, job))

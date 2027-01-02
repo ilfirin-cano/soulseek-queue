@@ -6,8 +6,8 @@ import uuid
 
 from flask import Blueprint, jsonify, send_file
 
-from . import playlists, wave
-from .config import RECENT_PLAYLIST_ID, REQUEST_PLAYLIST_ID
+from . import playlists, portions, wave, waves
+from .config import RECENT_PLAYLIST_ID, is_request
 from .db import connect
 from .downloads import retry_track, schedule_download
 from .lastfm import lastfm_recommendations
@@ -53,18 +53,33 @@ def create():
         name = playlists.recommendation_playlist_name(body)
         if playlist_id != RECENT_PLAYLIST_ID:
             name = playlists.unique_playlist_name(name, playlist_id)
-        if playlist_id == REQUEST_PLAYLIST_ID:
-            playlists.start_request(str(body.get("run") or "")[:64], time.time(), wave.checked_about(body.get("about")))
+        if is_request(playlist_id):
+            about = wave.checked_about(body.get("about"))
+            if about:
+                # Место могли занять, пока список подбирали и просматривали.
+                playlist_id, name = wave.playlist_of(about)
+                name = playlists.unique_playlist_name(name, playlist_id)
+            playlists.start_request(playlist_id, str(body.get("run") or "")[:64], time.time(), about)
         items = playlists.store_recommendation_playlist(items, playlist_id, name, mode)
         result = {"playlist_id": playlist_id, "name": name, "category": mode, "items": items}
         if body.get("queue"):
             result["queue"] = playlists.queue_recommendations(
                 items, start=bool(body.get("start", True)), download=bool(body.get("download", True)))
+            if is_request(playlist_id):
+                show_to_player(waves.get(playlist_id).run, items)
         else:
             playlists.sync_navidrome_playlist()
         return jsonify(result), 201
     except Exception as exc:
         return jsonify(error=str(exc)), 400
+
+
+def show_to_player(run, items):
+    """Волна, выбранная в веб-интерфейсе, видна плееру так же, как заказанная им самим."""
+    if not portions.known([run]):
+        portions.begin(run)
+    portions.add(run, items)
+    portions.finish(run)
 
 
 @bp.get("/api/playlists/<playlist_id>")
@@ -77,7 +92,12 @@ def get_one(playlist_id):
 
 @bp.delete("/api/playlists/<playlist_id>")
 def delete_one(playlist_id):
-    if not playlists.delete_playlist(playlist_id):
+    if is_request(playlist_id):
+        wave.abandon([playlist_id])
+        deleted = playlists.remove_request(playlist_id)
+    else:
+        deleted = playlists.delete_playlist(playlist_id)
+    if not deleted:
         return jsonify(error="Плейлист не найден."), 404
     return jsonify(ok=True)
 

@@ -95,7 +95,7 @@ def test_downloads_under_way_count_until_they_get_old(plays, orders, fill, add_t
 def restart(ago=0):
     """Перезапуск сервера, после прошлого заказа прошло ago секунд."""
     save_settings({"wave_autofill_at": time.time() - ago})
-    autofill.own().mine.reset()
+    autofill.own().mine.id, autofill.own().mine.at = None, 0.0
     autofill.own().failures, autofill.own().waiting = 0, None
     db.init_db()
 

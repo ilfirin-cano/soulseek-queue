@@ -9,8 +9,8 @@ import secrets
 import sqlite3
 import time
 
-from . import autofill, navidrome, playlists, wave
-from .config import PERSONAL_PLAYLISTS, PERSONAL_SETTINGS, personal_id
+from . import autofill, navidrome, playlists, wave, waves
+from .config import PERSONAL_PLAYLISTS, PERSONAL_SETTINGS, is_request, personal_id
 from .db import as_person, connect
 
 log = logging.getLogger("soulqueue")
@@ -113,6 +113,9 @@ def remove(person_id):
         db.executemany("DELETE FROM settings WHERE key=?", [(personal_id(key, person_id),) for key in PERSONAL_SETTINGS])
         db.execute("DELETE FROM wave_portion_items WHERE portion_id=?", (ids[-1],))
         db.execute("DELETE FROM wave_portions WHERE id=?", (ids[-1],))
+        db.execute(f"DELETE FROM waves WHERE playlist_id IN ({marks})", ids)
+        # Записи убранных волн остались, хотя самих плейлистов уже нет.
+        db.execute(f"DELETE FROM playlist_entries WHERE playlist_id IN ({marks})", ids)
     for playlist_id in ids:
         playlists.delete_playlist(playlist_id)
     autofill.forget(person_id)
@@ -120,29 +123,54 @@ def remove(person_id):
 
 
 def hand_over():
-    """Отдать личные плейлисты их хозяевам.
+    """Отдать личные плейлисты их хозяевам и назвать волны по их содержанию.
 
     Navidrome записывает все M3U на первого администратора, но сменённого владельца и название потом сохраняет.
+    Место волны занимает то одна, то другая, а плейлист в Navidrome остаётся тем же, поэтому меняется его название.
     """
     with connect() as db:
         people = db.execute("SELECT id,navidrome_id FROM people").fetchall()
         names = dict(db.execute("SELECT id,name FROM recommendation_playlists").fetchall())
-    mine = {}
-    for row in people:
+    mine = {}   # {файл: (чей, название, меняется ли название со временем)}
+    for person_id, navidrome_id in [("", None), *((row["id"], row["navidrome_id"]) for row in people)]:
         for base, title in PERSONAL_PLAYLISTS.items():
-            if name := names.get(personal_id(base, row["id"])):
-                mine[f"{playlists.safe_playlist_folder(name)}.m3u"] = row["navidrome_id"], title
+            playlist_id = personal_id(base, person_id)
+            one = waves.get(playlist_id) if is_request(playlist_id) else None
+            if playlist_id in names and (person_id or one):
+                mine[f"{playlists.safe_playlist_folder(names[playlist_id])}.m3u"] = navidrome_id, one and waves.title(one) or title, bool(one)
     if not mine:
         handover["error"] = None
         return
     try:
         for playlist in navidrome.native_call("GET", "playlist"):
             path = playlist.get("path")
-            owner, title = next((to for file, to in mine.items() if path and navidrome.same_path(path, file)), (None, None))
+            owner, title, changing = next((to for file, to in mine.items() if path and navidrome.same_path(path, file)), (None, None, False))
+            # Запись передаётся целиком: старые версии Navidrome стирают поля, которых нет в запросе.
             if owner and playlist.get("ownerId") != owner:
-                # Запись передаётся целиком: старые версии Navidrome стирают поля, которых нет в запросе.
                 navidrome.native_call("PUT", f"playlist/{playlist['id']}", json={**playlist, "ownerId": owner, "name": title, "public": False})
+            elif changing and playlist.get("name") != title:
+                rename(playlist, title)
         handover["error"] = None
     except RuntimeError as exc:
         handover["error"] = f"Плейлисты не удалось передать их владельцам: {exc}"
         log.warning("Could not hand playlists over: %s", exc)
+
+
+def rename(playlist, title):
+    """Без прав администратора Navidrome не даёт менять чужое; плейлист тогда остаётся «Волной по запросу», и это не сбой."""
+    try:
+        navidrome.native_call("PUT", f"playlist/{playlist['id']}", json={**playlist, "name": title})
+    except RuntimeError as exc:
+        log.info("Could not rename playlist: %s", exc)
+
+
+def delete_imported(file):
+    """Убрать из Navidrome плейлист удалённого M3U: сам он его не удаляет."""
+    if not navidrome.configured():
+        return
+    try:
+        for playlist in navidrome.native_call("GET", "playlist"):
+            if playlist.get("path") and navidrome.same_path(playlist["path"], file):
+                navidrome.native_call("DELETE", f"playlist/{playlist['id']}")
+    except RuntimeError as exc:
+        log.warning("Could not delete playlist from Navidrome: %s", exc)

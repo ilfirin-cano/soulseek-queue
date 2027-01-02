@@ -5,7 +5,7 @@ import time
 
 from flask import Blueprint, jsonify, request
 
-from . import autofill, catalog, navidrome, people, portions, singles, state, wave
+from . import autofill, catalog, navidrome, people, portions, singles, state, wave, waves
 from .config import API_ACCESS_KEY
 from .db import person, save_settings, settings
 from .routes_queue import abandon, json_body
@@ -124,7 +124,7 @@ def start():
 
 @bp.post("/wave/<portion_id>/more")
 def more(portion_id):
-    """Дописать в текущую волну по запросу ещё треков."""
+    """Дописать в сохранённую волну по запросу ещё треков."""
     asked = f"POST /api/v1/wave/{portion_id[:8]}/more"
     try:
         body = json_body()
@@ -138,8 +138,8 @@ def more(portion_id):
         wave.log_event("api", f"{asked} → отклонено: {exc}"[:600])
         return jsonify(error=str(exc)), 400
     if started is None:
-        wave.log_event("api", f"{asked} → отклонено: волну уже заменила другая")
-        return jsonify(error="Это уже не текущая волна по запросу."), 409
+        wave.log_event("api", f"{asked} → отклонено: этой волны больше нет")
+        return jsonify(error="Этой волны больше нет: её начали заново, убрали или заменила другая."), 409
     wave.log_event("api", f"{asked} → {'начат подбор продолжения' if started else 'прежние треки ещё в работе, новый подбор не нужен'}")
     return jsonify(id=portion_id, started=started), 202
 
@@ -153,14 +153,33 @@ def mine():
     return jsonify(result)
 
 
+@bp.get("/wave/list")
+def saved():
+    """Волны по запросу, которые хранит сервис: каждую можно слушать дальше с того же места."""
+    result = autofill.saved_waves()
+    note("saved", f"GET /api/v1/wave/list → волн {len(result)}")
+    return jsonify(waves=result, limit=waves.limit())
+
+
+@bp.delete("/wave/<portion_id>")
+def forget(portion_id):
+    """Убрать сохранённую волну. Файлы остаются, повторная просьба ничего не меняет."""
+    one = waves.by_run(portion_id)
+    if one:
+        name = autofill.watched_request(one).name
+        autofill.forget_wave(one)
+        wave.log_event("api", f"DELETE /api/v1/wave/{portion_id[:8]} → убрана {name}"[:600])
+    return jsonify(removed=bool(one))
+
+
 @bp.put("/wave/<kind>/order")
 def reorder(kind):
-    """Запомнить порядок, в котором плеер играет волну: слушатель переставил треки в очереди."""
+    """Запомнить порядок, в котором плеер играет волну: слушатель переставил треки в очереди. kind — mine, request или номер волны."""
     songs = json_body().get("navidrome_ids")
     if not isinstance(songs, list) or not all(isinstance(song, str) for song in songs):
         return jsonify(error="navidrome_ids — список номеров песен в новом порядке."), 400
-    if not (watched := autofill.watched_kind(kind)):
-        return jsonify(error="Нет такой волны: mine или request."), 404
+    if not (watched := autofill.watched_wave(kind)):
+        return jsonify(error="Такой волны нет."), 404
     changed = autofill.reorder(watched, songs[:1000])
     if changed:
         wave.log_event("api", f"PUT /api/v1/wave/{kind}/order → {watched.name}: порядок треков изменён")
@@ -170,8 +189,8 @@ def reorder(kind):
 @bp.delete("/wave/<kind>/tracks/<song_id>")
 def remove_track(kind, song_id):
     """Убрать один трек из плейлиста волны. Файл остаётся, а повторная просьба ничего не меняет."""
-    if not (watched := autofill.watched_kind(kind)):
-        return jsonify(error="Нет такой волны: mine или request."), 404
+    if not (watched := autofill.watched_wave(kind)):
+        return jsonify(error="Такой волны нет."), 404
     try:
         title = autofill.remove(watched, song_id)
     except RuntimeError as exc:
@@ -182,7 +201,7 @@ def remove_track(kind, song_id):
 
 
 @bp.get("/waves")
-def waves():
+def kinds():
     """Какие бывают волны и как они настроены: новая волна появляется в плеере без его обновления."""
     note("waves", "GET /api/v1/waves · список волн", REPEAT_SECONDS)
     return jsonify(waves=wave.catalog(), levels=[{"id": level, "title": title} for level, title in wave.LEVELS.items()])

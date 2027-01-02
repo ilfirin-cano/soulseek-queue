@@ -7,9 +7,9 @@ import re
 import shutil
 import threading
 
-from .config import DOWNLOAD_DESTINATION_PATH, RECENT_PLAYLIST_NAME, SLSKD_DOWNLOADS_PATH, split_playlist
+from .config import DOWNLOAD_DESTINATION_PATH, RECENT_PLAYLIST_NAME, SLSKD_DOWNLOADS_PATH, is_request, split_playlist
 from .db import connect, get_track, update_track
-from .playlists import append_navidrome_playlist_entry, downloads_folder, safe_playlist_folder
+from .playlists import append_navidrome_playlist_entry, downloads_folder, files_folder
 
 log = logging.getLogger("soulqueue")
 file_move_lock = threading.Lock()
@@ -100,8 +100,9 @@ def _move_completed_file_locked(track, transfer=None):
     if track["playlist_id"]:
         with connect() as db:
             playlist = db.execute("SELECT name FROM recommendation_playlists WHERE id=?", (track["playlist_id"],)).fetchone()
-        if playlist:
-            folder_name = safe_playlist_folder(playlist["name"])
+        if playlist or is_request(track["playlist_id"]):
+            # Волну по запросу могли убрать, пока файл качался; в «Загрузки» он от этого не попадает.
+            folder_name = files_folder(track["playlist_id"], playlist["name"] if playlist else "")
     folder_name = folder_name or downloads_folder(split_playlist(track["playlist_id"])[1])
     relative = pathlib.PurePosixPath(folder_name, remote_parts[-1])
     destination = (destination_root / pathlib.Path(*relative.parts)).resolve()

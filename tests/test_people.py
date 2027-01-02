@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from soulqueue import autofill, db, navidrome, people, playlists, portions, searches, singles, wave
+from soulqueue import autofill, db, navidrome, people, playlists, portions, searches, singles, wave, waves
 from soulqueue.db import as_person, connect, get_track, save_settings, settings
 
 
@@ -132,8 +132,8 @@ def test_waves_of_two_people_run_side_by_side(client, server, masha, monkeypatch
                      f"wave_request-{masha['id']}": "Волна по запросу (masha)"}
     assert queued == set(names)
     with as_person(masha["id"]):
-        assert settings()["wave_request_run"] and playlists.request_wave()[1]["artist"] == "Ария"
-    assert not settings()["wave_request_run"]
+        assert waves.latest().about["artist"] == "Ария"
+    assert waves.latest() is None
 
 
 def test_plays_and_orders_are_separate(client, server, masha, base, monkeypatch):
@@ -240,10 +240,10 @@ def test_old_shown_table_is_kept(client):
 def test_request_waves_of_everyone_survive_many_portions(client, server, masha, monkeypatch):
     monkeypatch.setattr(portions, "KEEP", 2)
     portions.begin("своя")
-    save_settings({"wave_request_run": "своя"})
+    waves.begin("wave_request", "своя", 1, None)
     with as_person(masha["id"]):
         portions.begin("машина")
-        save_settings({"wave_request_run": "машина"})
+        waves.begin(playlists.own_id("wave_request"), "машина", 1, None)
     for n in range(5):
         portions.begin(f"п{n}")
     assert portions.payload("своя") and portions.payload("машина") and not portions.payload("п0")

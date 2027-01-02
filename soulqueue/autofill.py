@@ -1,17 +1,17 @@
-"""Запас новых треков в «Моей волне» и очистка обеих волн от прослушанного.
+"""Запас новых треков в «Моей волне» и очистка всех волн от прослушанного.
 
 Что прослушано, сервис узнаёт у Navidrome, поэтому плееру ничего сообщать не нужно. Заказы зависят только
 от запаса, а не от времени: пока музыку не слушают, запас не тратится и новых заказов нет.
 
-У «Волны по запросу» запаса нет: она ситуативная, и продолжение подбирается, только когда его просит плеер.
+У волн по запросу запаса нет: они ситуативные, и продолжение подбирается, только когда его просит плеер.
 """
 import datetime
 import logging
 import threading
 import time
 
-from . import navidrome, playlists, portions, state, wave
-from .config import DOWNLOADING, REQUEST_NAME, REQUEST_PLAYLIST_ID, RUNNING_SEARCHES, STATUS_GROUPS, WAVE_NAME, WAVE_PLAYLIST_ID, sql_list
+from . import navidrome, playlists, portions, state, wave, waves
+from .config import DOWNLOADING, RUNNING_SEARCHES, STATUS_GROUPS, WAVE_NAME, WAVE_PLAYLIST_ID, sql_list
 from .db import as_person, connect, person, save_settings, settings
 
 log = logging.getLogger("soulqueue")
@@ -37,25 +37,44 @@ RECENT = 20               # из стольких последних просл�
 
 
 class Watched:
-    """Плейлист, за прослушиванием которого следит сервис: где хранится время последнего, какая порция заказана последней и когда."""
+    """«Моя волна», за прослушиванием которой следит сервис: какая порция заказана последней и когда."""
 
-    def __init__(self, playlist_id, name, heard_key):
-        self.playlist_id, self.name, self.heard_key = playlist_id, name, heard_key
-        self.reset()
+    def __init__(self, playlist_id, name):
+        self.playlist_id, self.name = playlist_id, name
+        self.id, self.at = None, 0.0
 
-    def reset(self, run=None):
-        self.id, self.at, self.run = None, 0.0, run
+    def heard(self):
+        return float(settings()["wave_last_heard"])
+
+    def save_heard(self, at):
+        # Новое прослушивание снова разрешает автопополнение.
+        save_settings({"wave_last_heard": at, "wave_autofill_tries": 0})
 
     def note(self, text):
         wave.log_event("auto", f"{self.name}: {text}")
 
 
+class WatchedRequest(Watched):
+    """То же для одной из волн по запросу. run — её порция: пока волна та же, номер не меняется."""
+
+    def __init__(self, one):
+        super().__init__(one.playlist_id, waves.title(one) or wave.name_of(one.playlist_id))
+        self.run = one.run
+
+    def heard(self):
+        one = waves.get(self.playlist_id)
+        return one.heard if one else 0
+
+    def save_heard(self, at):
+        waves.mark_heard(self.playlist_id, at)
+
+
 class Listener:
-    """Автопополнение одного человека: его волны и что известно о его прослушиваниях. Чтение прослушиваний у обеих волн общее."""
+    """Автопополнение одного человека: его волны и что известно о его прослушиваниях. Чтение прослушиваний у всех волн общее."""
 
     def __init__(self):
-        self.mine = Watched(playlists.own_id(WAVE_PLAYLIST_ID), playlists.own_name(WAVE_NAME), "wave_last_heard")
-        self.request = Watched(playlists.own_id(REQUEST_PLAYLIST_ID), playlists.own_name(REQUEST_NAME), "wave_request_last_heard")
+        self.mine = Watched(playlists.own_id(WAVE_PLAYLIST_ID), playlists.own_name(WAVE_NAME))
+        self.requests = {}
         self.error, self.caught_up, self.failures, self.waiting = None, False, 0, None
 
 
@@ -98,7 +117,7 @@ def read_plays():
 
 
 def mark_heard(watched, plays):
-    """Отметить прослушанные треки плейлиста. Новое прослушивание снова разрешает автопополнение."""
+    """Отметить прослушанные треки плейлиста."""
     last = 0
     with connect() as db:
         rows = db.execute("SELECT id,path,heard_at,fresh_from FROM playlist_entries WHERE playlist_id=?", (watched.playlist_id,)).fetchall()
@@ -107,10 +126,8 @@ def mark_heard(watched, plays):
             last = max(last, at)
             if at and not row["heard_at"]:
                 db.execute("UPDATE playlist_entries SET heard_at=? WHERE id=?", (at, row["id"]))
-    if last > float(settings()[watched.heard_key]):
-        save_settings({watched.heard_key: last})
-        if watched is own().mine:
-            save_settings({"wave_autofill_tries": 0})
+    if last > watched.heard():
+        watched.save_heard(last)
 
 
 def skipped(entries):
@@ -144,7 +161,7 @@ def stock(watched):
 
 def tidy(watched, entries, passed):
     """После перерыва убрать из плейлиста прослушанное и пропущенное. Файлы и записи о них остаются."""
-    if time.time() - float(settings()[watched.heard_key]) < QUIET_SECONDS:
+    if time.time() - watched.heard() < QUIET_SECONDS:
         return False
     skipped_ids = {entry["id"] for entry in passed}
     old = [entry for entry in entries if entry["heard_at"] or entry["id"] in skipped_ids]
@@ -154,7 +171,7 @@ def tidy(watched, entries, passed):
     if not old:
         return False
     playlists.hide_entries([entry["id"] for entry in old], skipped_ids)
-    if watched is own().request:
+    if watched is not own().mine:
         portions.hide(watched.run, [entry["path"] for entry in old])
     missed = sum(entry["id"] in skipped_ids for entry in old)
     watched.note(f"убрано из плейлиста: прослушанных {len(old) - missed}, пропущенных {missed}. Файлы остались на диске")
@@ -227,20 +244,24 @@ def exists(watched):
         return bool(db.execute("SELECT 1 FROM recommendation_playlists WHERE id=?", (watched.playlist_id,)).fetchone())
 
 
-def current_request():
-    """Есть ли «Волна по запросу», за прослушиванием которой нужно следить."""
-    run = playlists.request_wave()[0]
-    if own().request.run != run:
-        own().request.reset(run)
-    return bool(run) and exists(own().request)
+def watched_request(one):
+    """Состояние сохранённой волны; начатая заново начинает и его."""
+    requests = own().requests
+    if one.playlist_id not in requests or requests[one.playlist_id].run != one.run:
+        requests[one.playlist_id] = WatchedRequest(one)
+    return requests[one.playlist_id]
+
+
+def saved_requests():
+    """Волны по запросу, за прослушиванием которых нужно следить."""
+    return [watched for one in waves.listing() if exists(watched := watched_request(one))]
 
 
 def check():
     if not navidrome.configured():
         return
     lists = [own().mine] if enabled() and exists(own().mine) else []
-    if current_request():
-        lists.append(own().request)
+    lists += saved_requests()
     if not lists:
         return
     try:
@@ -265,29 +286,29 @@ def check():
 def extend(portion_id, about=None, quick=wave.QUICK):
     """Продолжить волну по запросу по просьбе плеера: в его очереди она кончается.
 
-    Вернуть, начат ли подбор; None — это уже не текущая волна. about нужен, только если сервис не помнит, о чём она.
+    Вернуть, начат ли подбор; None — такой волны больше нет. about нужен, только если сервис не помнит, о чём она.
     """
-    run, known = playlists.request_wave()
-    if run != portion_id or wave.current_run(own().request.playlist_id) not in (None, portion_id):
+    one = waves.by_run(portion_id)
+    if not one or wave.current_run(one.playlist_id) not in (None, portion_id):
         return None
+    run, known, request = one.run, one.about, watched_request(one)
     if not known and not about:
         raise ValueError("Неизвестно, о чём эта волна: передайте about.")
     if not known:
-        playlists.remember_request(about)
-    current_request()
-    _, _, _, _, every = stock(own().request)
-    recently = time.time() - max(own().request.at, float(settings()["wave_request_from"])) < SHARED_SECONDS
+        waves.remember(one.playlist_id, about)
+    _, _, _, _, every = stock(request)
+    recently = time.time() - max(request.at, one.begun) < SHARED_SECONDS
     if every >= MAX_BACKLOG or every > STRAGGLERS and recently and not state.pause_event.is_set():
         return False
     if navidrome.configured():
         try:
             # Половина продолжения подбирается от прослушанного, поэтому последние минуты тоже важны.
-            mark_heard(own().request, read_plays())
+            mark_heard(request, read_plays())
         except RuntimeError as exc:
             log.warning("Could not read plays: %s", exc)
-    _, started = wave.start(PORTION, wave.saved_level(known or about), "all", job_id=run, about=known or about, recent=playlists.request_heard(RECENT), quick=quick)
+    _, started = wave.start(PORTION, wave.saved_level(known or about), "all", job_id=run, about=known or about, recent=playlists.request_heard(one, RECENT), quick=quick)
     if started:
-        own().request.id, own().request.at = run, time.time()
+        request.id, request.at = run, time.time()
     return started
 
 
@@ -314,11 +335,35 @@ def songs_of(entries, search=False):
     return songs
 
 
-def watched_kind(kind):
-    """Плейлист волны по названию из адреса: mine или request."""
-    if kind == "request":
-        current_request()
-    return {"mine": own().mine, "request": own().request}.get(kind)
+def watched_wave(name):
+    """Волна по названию из адреса: mine, номер сохранённой волны или request — начатая последней."""
+    if name == "mine":
+        return own().mine
+    one = waves.latest() if name == "request" else waves.by_run(name)
+    return watched_request(one) if one else None
+
+
+def saved_waves():
+    """Сохранённые волны по запросу для плеера, начатые последними — первыми."""
+    found, kept = waves.listing(), portions.known(one.run for one in waves.listing())
+    result = []
+    for one in found:
+        # О чём волна, начатая до версии 0.0.24, неизвестно, и показать её нечем.
+        if not one.about or one.run not in kept:
+            continue
+        request = watched_request(one)
+        entries, _, ready, _, every = stock(request)
+        result.append({"id": one.run, "about": one.about, "title": request.name, "tracks": len(entries), "unheard": ready, "pending": every,
+                       "picking": wave.current_run(one.playlist_id) == one.run, "created": one.begun,
+                       "heard": one.heard if one.heard > one.begun else None, "replaceable": not one.lasting})
+    return result
+
+
+def forget_wave(one):
+    """Убрать сохранённую волну: плейлист и ненайденное уходят, файлы остаются."""
+    wave.abandon([one.playlist_id])
+    playlists.remove_request(one.playlist_id)
+    own().requests.pop(one.playlist_id, None)
 
 
 def reorder(watched, song_ids):
@@ -352,7 +397,7 @@ def remove(watched, song_id):
         return None
     ids = [entry["id"] for entry in found]
     playlists.hide_entries(ids, set(ids))
-    if watched is own().request:
+    if watched is not own().mine:
         portions.hide(watched.run, [entry["path"] for entry in found])
     return found[0]["title"]
 

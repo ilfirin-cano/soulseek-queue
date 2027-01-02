@@ -1,12 +1,11 @@
 """Продолжение «Волны по запросу» по просьбе плеера."""
 import datetime
-import json
 import time
 
 import pytest
 
-from soulqueue import autofill, navidrome, playlists, portions, state, wave, wave_sources as sources
-from soulqueue.db import connect, get_track, settings
+from soulqueue import autofill, navidrome, playlists, portions, wave, wave_sources as sources, waves
+from soulqueue.db import connect, get_track
 from test_wave import clean, finished, pause, song  # noqa: F401
 
 HOUR = 3600
@@ -77,11 +76,11 @@ def listen(world, count, at=None):
 
 def test_refill_does_not_overwrite_a_wave_picked_by_hand(client, world, base):
     run = order(client, limit=4)
-    playlists.start_request("другая", time.time(), {"kind": "artist", "artist": "Алиса", "title": ""})
+    playlists.start_request("wave_request", "другая", time.time(), {"kind": "artist", "artist": "Алиса", "title": ""})
     before = len(client.get("/api/tracks").json)
     wave.start(15, "known", "yandex", job_id=run, about=TRACK, recent=[])
     settle()
-    assert len(client.get("/api/tracks").json) == before and settings()["wave_request_run"] == "другая"
+    assert len(client.get("/api/tracks").json) == before and waves.latest().run == "другая"
 
 
 @pytest.mark.parametrize("source", ["yandex", "all"])
@@ -112,7 +111,7 @@ def test_nothing_is_ordered_until_the_player_asks(client, world, base, more):
     assert more(run).json == {"id": run, "started": True}
     settle()
     added = download_all(base)
-    assert len(first) == 4 and len(added) == 15 and settings()["wave_request_run"] == run
+    assert len(first) == 4 and len(added) == 15 and waves.latest().run == run
     payload = portions.payload(run)
     assert payload["done"] and [item["position"] for item in payload["items"]] == list(range(1, 20))
 
@@ -151,7 +150,7 @@ def test_heard_leaves_the_wave_and_its_portion_after_a_break(client, world, base
     with connect() as db:
         # Очередь могли очистить: порция узнаёт ушедшие треки по файлам.
         db.execute("DELETE FROM tracks")
-        db.execute("UPDATE settings SET value=? WHERE key='wave_request_last_heard'", (time.time() - 3 * HOUR,))
+        db.execute("UPDATE waves SET heard=?,begun=begun-20000", (time.time() - 3 * HOUR,))
     for path in world:
         world[path] -= 3 * HOUR
     autofill.check()
@@ -176,7 +175,7 @@ def test_wave_picked_by_hand_can_be_continued(client, world, base, more):
     download_all(base)
     assert more("j1").json["started"]
     settle()
-    assert json.loads(settings()["wave_request_about"]) == TRACK and len(download_all(base)) == 15
+    assert waves.latest().about == {**TRACK} and len(download_all(base)) == 15
 
 
 def test_requests_for_more_that_change_nothing(client, world, base, more):
@@ -184,9 +183,12 @@ def test_requests_for_more_that_change_nothing(client, world, base, more):
     assert more(run).json == {"id": run, "started": False}  # Первые треки ещё в работе.
     download_all(base)
     # Волна начата прежней версией: о чём она, говорит плеер.
-    playlists.remember_request(None)
+    waves.remember("wave_request", None)
     assert more(run).status_code == 400
-    assert more(run, about=TRACK).json["started"] and playlists.request_wave() == (run, TRACK)
+    assert more(run, about=TRACK).json["started"] and waves.latest()[1:3] == (TRACK, run)
     settle()
-    other = order(client, {"kind": "artist", "artist": "Алиса"})
-    assert more(run).status_code == 409 and settings()["wave_request_run"] == other
+    download_all(base)
+    order(client, {"kind": "artist", "artist": "Алиса"})
+    assert more(run).json["started"]   # Другая волна этой не мешает.
+    settle()
+    assert more(order(client)).status_code == 202 and more(run).status_code == 409   # А начатая заново получила другой номер.

@@ -512,7 +512,7 @@ async function showPlaylists() {
   $('#playlist-list').hidden = false;
   try {
     const {playlists} = await api('/api/playlists');
-    $('#playlist-list').innerHTML = playlists.map(item => `<div class="row" data-playlist="${esc(item.id)}"><button class="playlist-link">${esc(item.name)}</button>
+    $('#playlist-list').innerHTML = playlists.map(item => `<div class="row" data-playlist="${esc(item.id)}"><button class="playlist-link">${esc(item.title || item.name)}</button>
       <span class="badge">${item.downloaded_count} скачано · ${item.recommendation_count} в списке</span></div>`).join('')
       || '<div class="empty">Плейлистов пока нет. Получите рекомендации и сохраните их плейлистом.</div>';
   } catch (error) {
@@ -533,7 +533,7 @@ async function openPlaylist(id) {
   /* Треки прошлых версий плейлиста остаются в M3U, хотя в текущем списке рекомендаций их уже нет. */
   const listed = new Set(playlist.items.map(item => item.downloaded_path));
   const earlier = playlist.downloaded_items.filter(item => !listed.has(item.path));
-  const html = `<div class="section-head playlist-head"><div><button class="text-button" data-playlist-action="back">← Все плейлисты</button><h2>${esc(playlist.name)}</h2>
+  const html = `<div class="section-head playlist-head"><div><button class="text-button" data-playlist-action="back">← Все плейлисты</button><h2>${esc(playlist.title || playlist.name)}</h2>
     <p>Скачано: ${playlist.downloaded_items.length} · в списке: ${playlist.items.length}</p></div><div class="queue-actions">
     ${found ? `<button class="primary" data-playlist-action="download">Скачать найденное · ${found}</button>` : ''}
     ${missing ? `<button class="${found ? 'secondary' : 'primary'}" data-playlist-action="queue">Скачать недостающие · ${missing}</button>` : ''}
@@ -542,7 +542,7 @@ async function openPlaylist(id) {
     <div class="card">${playlist.items.map(item => row([item.artist, item.title].filter(Boolean).join(' — '), item.source, item.state)).join('')}
     ${earlier.map(item => row(item.title, 'Скачано раньше', 'available')).join('')}${playlist.items.length + earlier.length ? '' : '<div class="empty">Плейлист пуст</div>'}</div>`;
   if (html !== playlistHtml || $('#playlist-detail').hidden) $('#playlist-detail').innerHTML = playlistHtml = html;
-  $('#playlist-detail').dataset.name = playlist.name;
+  $('#playlist-detail').dataset.name = playlist.title || playlist.name;
   $('#playlist-list').hidden = true;
   $('#playlist-detail').hidden = false;
 }
@@ -852,7 +852,7 @@ $('#wave-kind').onchange = () => {
     $(`#wave-${name}`).required = shown;
   }
   $('#wave-kind-note').hidden = !chosen;
-  $('#wave-kind-note').textContent = chosen ? `${chosen.note} Попадает в плейлист «Волна по запросу» и заменяет прежнюю такую волну; файлы остаются.` : '';
+  $('#wave-kind-note').textContent = chosen ? `${chosen.note} Попадает в свой плейлист, «Мою волну» не трогает. Такая же прежняя волна начнётся заново; файлы остаются.` : '';
 };
 function waveAbout() {
   const kind = $('#wave-kind').value;

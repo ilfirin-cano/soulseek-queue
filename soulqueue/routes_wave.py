@@ -100,7 +100,8 @@ def start():
     try:
         job, started = wave.start(body.get("limit", 25), str(body.get("level", "known")), str(body.get("source", "auto")),
                                   bool(body.get("download", True)), str(body.get("job") or "")[:64], body.get("source_shares"), body.get("about"))
-        playlist_id, name = wave.playlist_of(body.get("about"))
+        playlist_id = wave.place_of(job) or wave.playlist_of(wave.checked_about(body.get("about")))[0]
+        name = wave.name_of(playlist_id)
     except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
     return jsonify(job=job, started=started, playlist_id=playlist_id, playlist_name=name), 202

@@ -1,6 +1,5 @@
 """Плейлисты рекомендаций: хранение, постановка в очередь и файлы M3U."""
 import hashlib
-import json
 import logging
 import os
 import pathlib
@@ -9,10 +8,10 @@ import threading
 import time
 import uuid
 
-from . import navidrome, state
+from . import navidrome, state, waves
 from .config import (AUDIO_EXTS, DOWNLOAD_DESTINATION_PATH, DOWNLOADS_PLAYLIST_ID, DOWNLOADS_PLAYLIST_NAME,
-                     NAVIDROME_MUSIC_PATH, NAVIDROME_PLAYLIST_PATH, RECENT_PLAYLIST_ID, RECENT_PLAYLIST_NAME, REQUEST_PLAYLIST_ID,
-                     STATUS_GROUPS, WAVE_PLAYLIST_ID, personal_id, split_playlist, sql_list)
+                     NAVIDROME_MUSIC_PATH, NAVIDROME_PLAYLIST_PATH, RECENT_PLAYLIST_ID, RECENT_PLAYLIST_NAME, REQUEST_NAME,
+                     STATUS_GROUPS, WAVE_PLAYLIST_ID, is_request, personal_id, split_playlist, sql_list, sql_requests)
 from .db import as_person, connect, person, save_settings, settings
 
 log = logging.getLogger("soulqueue")
@@ -209,7 +208,17 @@ def safe_playlist_folder(name):
     return (cleaned[:120] or "Плейлист")
 
 
+def files_folder(playlist_id, name):
+    """Папка для файлов плейлиста. У всех волн по запросу одного человека она общая: одна песня бывает сразу в нескольких."""
+    if not is_request(playlist_id):
+        return safe_playlist_folder(name)
+    with as_person(split_playlist(playlist_id)[1]):
+        return safe_playlist_folder(own_name(REQUEST_NAME))
+
+
 def _seed_playlist_entries(playlist_id):
+    if is_request(playlist_id):
+        return   # По общей папке не понять, из какой волны файл.
     with playlist_seed_lock:
         _seed_playlist_entries_locked(playlist_id)
 
@@ -325,18 +334,36 @@ def hide_entries(ids, skipped=()):
     sync_navidrome_playlist()
 
 
-def start_request(run, at, about=None):
-    """Освободить «Волну по запросу» для подбора run о about, начатого в at. Повторный вызов для того же подбора ничего не меняет.
+def start_request(playlist_id, run, at, about=None):
+    """Начать в этом плейлисте волну о about: подбор run начат в at. Повторный вызов для того же подбора ничего не меняет.
 
     Прежние треки уходят из плейлиста, а те, что ещё не начали искаться, — и из очереди. Файлы остаются.
     """
-    if run and settings()["wave_request_run"] == run:
+    current = waves.get(playlist_id)
+    if run and current and current.run == run:
         return
     # Прослушанное до начала волны к ней не относится, поэтому отсчёт идёт с at.
-    save_settings({"wave_request_run": run or uuid.uuid4().hex, "wave_request_from": at,
-                   "wave_request_last_heard": at})
-    remember_request(about)
-    _release(own_id(REQUEST_PLAYLIST_ID), at)
+    waves.begin(playlist_id, run or uuid.uuid4().hex, at, about)
+    _release(playlist_id, at)
+    for extra in waves.surplus(playlist_id):
+        remove_request(extra.playlist_id)
+
+
+def remove_request(playlist_id):
+    """Убрать волну по запросу и её плейлист. Файлы остаются, и записи о них тоже: по ним видно, что уже слушали и пролистали."""
+    from . import people  # Он сам пользуется этим модулем.
+    _release(playlist_id, time.time())
+    waves.forget(playlist_id)
+    with playlist_sync_lock:
+        with connect() as db:
+            playlist = db.execute("SELECT name FROM recommendation_playlists WHERE id=?", (playlist_id,)).fetchone()
+            db.execute("DELETE FROM recommendation_items WHERE playlist_id=?", (playlist_id,))
+            db.execute("DELETE FROM recommendation_playlists WHERE id=?", (playlist_id,))
+        if playlist:
+            _delete_m3u(playlist["name"])
+    if playlist:
+        state.cleanup_pool.submit(people.delete_imported, f"{safe_playlist_folder(playlist['name'])}.m3u")
+    return bool(playlist)
 
 
 def start_over(run, at):
@@ -349,11 +376,14 @@ def start_over(run, at):
 
 def begun_at(playlist_id):
     """С какого времени идёт нынешняя волна плейлиста: треки, заказанные раньше, в него уже не попадают."""
-    key = {REQUEST_PLAYLIST_ID: "wave_request_from", WAVE_PLAYLIST_ID: "wave_from"}.get(split_playlist(playlist_id)[0])
-    if not key:
+    base, owner = split_playlist(playlist_id)
+    if is_request(playlist_id):
+        wave = waves.get(playlist_id)
+        return wave.begun if wave else 0
+    if base != WAVE_PLAYLIST_ID:
         return 0
-    with as_person(split_playlist(playlist_id)[1]):
-        return float(settings()[key])
+    with as_person(owner):
+        return float(settings()["wave_from"])
 
 
 def _release(playlist_id, at):
@@ -366,26 +396,36 @@ def _release(playlist_id, at):
         hide_entries([entry["id"] for entry in entries])
 
 
-def remember_request(about):
-    save_settings({"wave_request_about": json.dumps(about, ensure_ascii=False) if about else ""})
+def take_saved(playlist_id, items):
+    """Положить в волну песни, уже скачанные для других волн этого человека: второй раз их искать не нужно. items — рекомендации с номерами."""
+    wanted = {f"{item['artist']} - {item['title']}".casefold(): item for item in items if item.get("title")}
+    with connect() as db:
+        rows = db.execute(f"SELECT playlist_id,path,title FROM playlist_entries WHERE {sql_requests('playlist_id')} ORDER BY id").fetchall()
+    owner = split_playlist(playlist_id)[1]
+    saved = {row["title"].casefold(): row for row in rows if split_playlist(row["playlist_id"])[1] == owner and library_file(row["path"])}
+    with playlist_sync_lock, connect() as db:
+        for title, item in wanted.items():
+            if row := saved.get(title):
+                db.execute("UPDATE recommendation_items SET local_path=? WHERE id=?", (row["path"], item["id"]))
+                _renew_entry(db, playlist_id, row["path"], row["title"], None)
 
 
-def request_wave():
-    """(номер, о чём) текущей «Волны по запросу»; о чём — None, если волны нет или она начата до версии 0.0.24."""
-    saved = settings()
-    try:
-        about = json.loads(saved["wave_request_about"] or "null")
-    except ValueError:
-        about = None
-    return saved["wave_request_run"], about
+def _renew_entry(db, playlist_id, path, title, track_id):
+    """Поставить трек в конец плейлиста как новый, даже если он там уже был."""
+    now = time.time()
+    db.execute("""INSERT INTO playlist_entries(playlist_id,position,path,title,track_id,created)
+        VALUES(?,(SELECT COALESCE(MAX(position),0)+1 FROM playlist_entries WHERE playlist_id=?),?,?,?,?)
+        ON CONFLICT(playlist_id,path) DO UPDATE SET position=excluded.position,title=excluded.title,track_id=excluded.track_id,
+            created=excluded.created,fresh_from=excluded.created,heard_at=NULL,removed_at=NULL,skipped_at=NULL""",
+               (playlist_id, playlist_id, path, title, track_id, now))
 
 
-def request_heard(limit):
-    """Недавно прослушанные треки текущей «Волны по запросу», последние сверху, и те, что уже ушли из плейлиста: (исполнитель, название)."""
+def request_heard(wave, limit):
+    """Недавно прослушанные треки волны по запросу, последние сверху, и те, что уже ушли из плейлиста: (исполнитель, название)."""
     with connect() as db:
         rows = db.execute("""SELECT title FROM playlist_entries WHERE playlist_id=:playlist AND created>=:at AND heard_at>=:at
             ORDER BY heard_at DESC LIMIT :limit""",
-                          {"playlist": own_id(REQUEST_PLAYLIST_ID), "at": float(settings()["wave_request_from"]), "limit": limit}).fetchall()
+                          {"playlist": wave.playlist_id, "at": wave.begun, "limit": limit}).fetchall()
     parts = [re.split(r"\s+[-–—]\s+", row["title"], maxsplit=1) for row in rows]
     return [tuple(part) for part in parts if len(part) == 2]
 
@@ -420,8 +460,7 @@ def append_navidrome_playlist_entry(track, local_path):
                 playlist = db.execute("SELECT name FROM recommendation_playlists WHERE id=?", (playlist_id,)).fetchone()
             if not playlist:
                 return False
-            folder_name = safe_playlist_folder(playlist["name"])
-            if not path.parts or path.parts[0] != folder_name:
+            if not path.parts or path.parts[0] != files_folder(playlist_id, playlist["name"]):
                 return False
             _seed_playlist_entries(playlist_id)
             root = pathlib.Path(DOWNLOAD_DESTINATION_PATH or NAVIDROME_MUSIC_PATH or ".").resolve()
@@ -436,15 +475,9 @@ def append_navidrome_playlist_entry(track, local_path):
                 return False
             with connect() as db:
                 exists = db.execute("SELECT removed_at,track_id FROM playlist_entries WHERE playlist_id=? AND path=?", (playlist_id, normalized_path)).fetchone()
-                position = db.execute("SELECT COALESCE(MAX(position),0)+1 FROM playlist_entries WHERE playlist_id=?", (playlist_id,)).fetchone()[0]
-                if exists and exists["removed_at"] and exists["track_id"] != track["id"]:
-                    # Убранный после прослушивания трек скачан заново: он снова новый и встаёт в конец.
-                    db.execute("""UPDATE playlist_entries SET position=?,title=?,track_id=?,created=?,fresh_from=?,heard_at=NULL,removed_at=NULL,skipped_at=NULL
-                        WHERE playlist_id=? AND path=?""",
-                               (position, track["title"], track["id"], time.time(), time.time(), playlist_id, normalized_path))
-                elif not exists:
-                    db.execute("INSERT INTO playlist_entries(playlist_id,position,path,title,track_id,created) VALUES(?,?,?,?,?,?)",
-                               (playlist_id, position, normalized_path, track["title"], track["id"], time.time()))
+                # Убранный после прослушивания трек мог скачаться заново: тогда он снова новый и встаёт в конец.
+                if not exists or exists["removed_at"] and exists["track_id"] != track["id"]:
+                    _renew_entry(db, playlist_id, normalized_path, track["title"], track["id"])
                 else:
                     db.execute("UPDATE playlist_entries SET title=?,track_id=COALESCE(track_id,?) WHERE playlist_id=? AND path=?",
                                (track["title"], track["id"], playlist_id, normalized_path))
@@ -452,7 +485,7 @@ def append_navidrome_playlist_entry(track, local_path):
             if NAVIDROME_PLAYLIST_PATH:
                 playlist_dir = pathlib.Path(NAVIDROME_PLAYLIST_PATH)
                 playlist_dir.mkdir(parents=True, exist_ok=True)
-                output = playlist_dir / f"{folder_name}.m3u"
+                output = playlist_dir / f"{safe_playlist_folder(playlist['name'])}.m3u"
                 content = _playlist_m3u_content(playlist_id)
                 if not output.exists() or output.read_text(encoding="utf-8-sig") != content:
                     temporary = output.with_suffix(output.suffix + ".tmp")
@@ -486,17 +519,33 @@ def playlist_payload(playlist_id):
         item["state"] = "available" if item["available"] else item.get("download_status") or "recommended"
         recommendations.append(item)
     return {
-        "id": playlist["id"], "name": playlist["name"], "category": playlist["category"],
+        "id": playlist["id"], "name": playlist["name"], "title": shown_name(playlist_id, playlist["name"]), "category": playlist["category"],
         "updated_at": playlist["updated"], "items": recommendations,
         "downloaded_items": _playlist_entries(playlist_id),
     }
+
+
+def shown_name(playlist_id, name):
+    """Название для людей. Имя M3U от волны не зависит: за новой волной на том же месте остаётся тот же плейлист Navidrome."""
+    wave = waves.get(playlist_id)
+    return wave and waves.title(wave) or name
 
 
 def list_playlists():
     with connect() as db:
         playlists = db.execute("""SELECT p.*,(SELECT COUNT(*) FROM recommendation_items ri WHERE ri.playlist_id=p.id)
             AS recommendation_count FROM recommendation_playlists p ORDER BY name COLLATE NOCASE""").fetchall()
-    return [dict(playlist, downloaded_count=len(_playlist_entries(playlist["id"]))) for playlist in playlists]
+    return [dict(playlist, title=shown_name(playlist["id"], playlist["name"]), downloaded_count=len(_playlist_entries(playlist["id"])))
+            for playlist in playlists]
+
+
+def _delete_m3u(name):
+    if NAVIDROME_PLAYLIST_PATH:
+        output = pathlib.Path(NAVIDROME_PLAYLIST_PATH) / f"{safe_playlist_folder(name)}.m3u"
+        try:
+            output.unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("Could not delete playlist file %s: %s", output, exc)
 
 
 def delete_playlist(playlist_id):
@@ -513,11 +562,6 @@ def delete_playlist(playlist_id):
             db.execute("DELETE FROM playlist_entries WHERE playlist_id=?", (playlist_id,))
             db.execute("DELETE FROM recommendation_items WHERE playlist_id=?", (playlist_id,))
             db.execute("DELETE FROM recommendation_playlists WHERE id=?", (playlist_id,))
-        if NAVIDROME_PLAYLIST_PATH:
-            output = pathlib.Path(NAVIDROME_PLAYLIST_PATH) / f"{safe_playlist_folder(playlist['name'])}.m3u"
-            try:
-                output.unlink(missing_ok=True)
-            except OSError as exc:
-                log.warning("Could not delete playlist file %s: %s", output, exc)
+        _delete_m3u(playlist["name"])
     navidrome.request_scan()
     return True

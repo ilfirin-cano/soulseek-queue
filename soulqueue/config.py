@@ -41,14 +41,13 @@ DEFAULTS = {
     "wave_autofill_at": "0", "wave_autofill_portion": "",
     # Лог «Волны» один; эти номера строк отмечают, откуда начинаются подробный лог и постоянный.
     "wave_log_from": "0", "wave_history_log_from": "0",
-    # Какой подбор сейчас в «Волне по запросу» и с какого времени: более ранние треки в плейлист уже не попадают.
-    "wave_request_run": "", "wave_request_from": "0",
-    # То же для «Моей волны»: она начинается заново, только когда об этом просит плеер.
+    # Какой подбор сейчас в «Моей волне» и с какого времени: более ранние треки в плейлист уже не попадают.
+    # Заново она начинается, только когда об этом просит плеер.
     "wave_run": "", "wave_from": "0",
     # Известность треков для каждого вида волны (JSON); не заданные — «Известное».
     "wave_levels": "{}",
-    # О чём эта волна (JSON) и когда её слушали в последний раз.
-    "wave_request_about": "", "wave_request_last_heard": "0",
+    # Сколько волн по треку и исполнителю хранится у каждого.
+    "wave_slots": "5",
     # Отправные точки «Волны», по одному исполнителю на строку; список меняется в интерфейсе.
     "wave_artists": "\n".join((
         "Ария", "Пилот", "Екатерина Яшникова", "Мастер", "Чёрный Обелиск", "Чайф", "Наутилус Помпилиус", "Мельница",
@@ -61,9 +60,14 @@ SEARCH_LIMIT = int(os.environ.get("SEARCH_LIMIT", "34"))
 SEARCH_LIMIT_SECONDS = int(os.environ.get("SEARCH_LIMIT_SECONDS", "220"))
 WAVE_PLAYLIST_ID = "my_wave"
 WAVE_NAME = "Моя волна"
-# «Волна по запросу»: по треку, исполнителю или избранному. Каждая новая заменяет прежнюю.
+# Волны по запросу. У волн по треку и исполнителю несколько сменяемых мест, остальным достаётся по постоянному плейлисту.
+# Номера всех начинаются с wave_. Файлы лежат в одной общей папке, поэтому песня из двух волн не скачивается дважды.
 REQUEST_PLAYLIST_ID = "wave_request"
 REQUEST_NAME = "Волна по запросу"
+MAX_SLOTS = 20
+SLOTS = {REQUEST_PLAYLIST_ID: REQUEST_NAME, **{f"{REQUEST_PLAYLIST_ID}{n}": f"{REQUEST_NAME} {n}" for n in range(2, MAX_SLOTS + 1)}}
+LASTING = {"starred": ("wave_starred", "Похожее на избранное"), "precise": ("wave_precise", "Точно в моём вкусе")}
+REQUESTS = {**SLOTS, **dict(LASTING.values())}
 # Ключ для /api/v1; если задан, заменяет созданный в интерфейсе.
 API_ACCESS_KEY = os.environ.get("API_ACCESS_KEY", "").strip()
 AUDIO_EXTS = {".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wav", ".aiff", ".wma"}
@@ -80,11 +84,11 @@ DOWNLOAD_DESTINATION_PATH = os.environ.get("DOWNLOAD_DESTINATION_PATH", "").stri
 DOWNLOADS_PLAYLIST_ID = "downloads"
 DOWNLOADS_PLAYLIST_NAME = "Загрузки"
 # Эти плейлисты у каждого пользователя свои: к номеру добавляется номер человека, у владельца сервиса он пустой.
-PERSONAL_PLAYLISTS = {WAVE_PLAYLIST_ID: WAVE_NAME, REQUEST_PLAYLIST_ID: REQUEST_NAME, DOWNLOADS_PLAYLIST_ID: DOWNLOADS_PLAYLIST_NAME}
+PERSONAL_PLAYLISTS = {WAVE_PLAYLIST_ID: WAVE_NAME, **REQUESTS, DOWNLOADS_PLAYLIST_ID: DOWNLOADS_PLAYLIST_NAME}
 # Эти настройки тоже у каждого свои; остальные, в том числе всё о подборе, общие.
 PERSONAL_SETTINGS = (
     "wave_forgotten_at", "wave_last_heard", "wave_autofill_tries", "wave_autofill_at", "wave_autofill_portion",
-    "wave_request_run", "wave_request_from", "wave_run", "wave_from", "wave_request_about", "wave_request_last_heard")
+    "wave_run", "wave_from")
 RECENT_PLAYLIST_ID = "recent_tracks"
 RECENT_PLAYLIST_NAME = "Похожие на недавние прослушивания"
 # Перенос готового файла повторяется с растущей паузой, примерно в течение суток.
@@ -117,13 +121,27 @@ def split_playlist(playlist_id):
     return (base, person) if base in PERSONAL_PLAYLISTS else (playlist_id, "")
 
 
+def is_request(playlist_id):
+    return split_playlist(playlist_id)[0] in REQUESTS
+
+
 def is_wave(playlist_id):
-    return split_playlist(playlist_id)[0] in (WAVE_PLAYLIST_ID, REQUEST_PLAYLIST_ID)
+    return is_request(playlist_id) or split_playlist(playlist_id)[0] == WAVE_PLAYLIST_ID
 
 
 def sql_any(column, *bases):
     """Условие SQL: это один из личных плейлистов bases, чей бы он ни был. Только для постоянных имён из этого файла."""
     return "(" + " OR ".join(f"{column}='{base}' OR {column} GLOB '{base}-*'" for base in bases) + ")"
+
+
+def sql_requests(column):
+    """Условие SQL: это плейлист любой волны по запросу."""
+    return f"{column} GLOB 'wave_*'"
+
+
+def sql_waves(column):
+    """Условие SQL: это плейлист любой волны."""
+    return f"({sql_requests(column)} OR {sql_any(column, WAVE_PLAYLIST_ID)})"
 
 
 def sql_list(statuses):

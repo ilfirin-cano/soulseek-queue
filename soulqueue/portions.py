@@ -8,7 +8,7 @@ import threading
 import time
 
 from . import navidrome, state
-from .config import DOWNLOADS_PLAYLIST_ID, MAX_MOVE_ATTEMPTS, REQUEST_PLAYLIST_ID, STATUS_GROUPS, WAVE_PLAYLIST_ID, sql_any
+from .config import DOWNLOADS_PLAYLIST_ID, MAX_MOVE_ATTEMPTS, STATUS_GROUPS, WAVE_PLAYLIST_ID, sql_any
 from .db import connect
 from .playlists import library_file
 
@@ -27,10 +27,10 @@ def begin(portion_id):
     with connect() as db:
         db.execute("DELETE FROM wave_portion_items WHERE portion_id=?", (portion_id,))
         db.execute("INSERT OR REPLACE INTO wave_portions(id,created) VALUES(?,?)", (portion_id, time.time()))
-        # Волну по запросу могут продолжить и спустя много порций «Моей волны», поэтому текущая не удаляется.
+        # Сохранённую волну по запросу могут продолжить и спустя много других порций, поэтому её порция не удаляется.
         # Список отдельных загрузок хранится так же и не удаляется никогда.
         old = f"""(SELECT id FROM wave_portions WHERE NOT {sql_any("id", DOWNLOADS_PLAYLIST_ID)}
-                AND id NOT IN (SELECT value FROM settings WHERE {sql_any("key", "wave_request_run")})
+                AND id NOT IN (SELECT run FROM waves)
             ORDER BY created DESC,rowid DESC LIMIT -1 OFFSET ?)"""
         db.execute(f"DELETE FROM wave_portion_items WHERE portion_id IN {old}", (KEEP,))
         db.execute(f"DELETE FROM wave_portions WHERE id IN {old}", (KEEP,))
@@ -74,6 +74,13 @@ def add_track(portion_id, artist, title, track_id):
         path = known["path"] if known else None
         db.execute("INSERT INTO wave_portion_items(portion_id,artist,title,source,track_id,path,file_at) VALUES(?,?,?,'',?,?,?)",
                    (portion_id, artist, title, track_id, path, now if path else None))
+
+
+def known(portion_ids):
+    """Какие из этих порций есть в базе."""
+    with connect() as db:
+        every = {row[0] for row in db.execute("SELECT id FROM wave_portions")}
+    return every.intersection(portion_ids)
 
 
 def finish(portion_id, error=None):
@@ -170,8 +177,10 @@ def payload(portion_id):
     missing = [row for row in rows if row["path"] and not row["navidrome_id"] and not row["gone"] and library_file(row["path"])]
     found = _find_in_navidrome(missing) if missing else {}
     with connect() as db:
+        # Один и тот же файл бывает в нескольких волнах, поэтому место берётся из плейлиста этой.
         entries = {row["path"]: row for row in db.execute(f"""SELECT path,position,MAX(created,COALESCE(fresh_from,0)) AS added
-            FROM playlist_entries WHERE removed_at IS NULL AND {sql_any("playlist_id", WAVE_PLAYLIST_ID, REQUEST_PLAYLIST_ID)}""")}
+            FROM playlist_entries WHERE removed_at IS NULL AND (playlist_id=(SELECT playlist_id FROM waves WHERE run=:run)
+                OR {sql_any("playlist_id", WAVE_PLAYLIST_ID)} AND NOT EXISTS(SELECT 1 FROM waves WHERE run=:run))""", {"run": portion_id})}
     now, items = time.time(), []
     for position, row in enumerate(rows, start=1):
         if row["gone"]:
