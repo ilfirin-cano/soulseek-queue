@@ -1,6 +1,6 @@
 """Сохранённые волны по запросу: о чём каждая, в каком плейлисте лежит и когда её слушали.
 
-У волн по избранному и точной по одному постоянному плейлисту. Волны по треку и исполнителю делят несколько мест:
+У волн по избранному и точной по одному постоянному плейлисту. Волны по треку, исполнителю и тегу делят несколько мест:
 новая занимает свободное или вытесняет ту, что дольше всех не слушали. Поэтому плейлистов не становится всё больше.
 """
 import json
@@ -63,11 +63,11 @@ def by_run(run):
 
 def same(about):
     """По чему узнаётся та же волна, как бы ни были написаны исполнитель и название."""
-    return tuple(norm(about.get(name)) for name in ("kind", "artist", "title"))
+    return tuple(norm(about.get(name)) for name in ("kind", "artist", "title", "tag"))
 
 
 def limit():
-    """Сколько волн по треку и исполнителю хранится у каждого."""
+    """Сколько волн по треку, исполнителю и тегу хранится у каждого."""
     return prefs.number("slots")
 
 
@@ -126,4 +126,4 @@ def title(wave):
         return next(name for base, name in LASTING.values() if base == split_playlist(wave.playlist_id)[0])
     if not wave.about:
         return None
-    return "Волна: " + " — ".join(wave.about[part] for part in ("artist", "title") if wave.about.get(part))
+    return "Волна: " + " — ".join(wave.about[part] for part in ("artist", "title", "tag") if wave.about.get(part))

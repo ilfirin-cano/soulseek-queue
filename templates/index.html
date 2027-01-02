@@ -17,7 +17,7 @@
         <span class="connection" id="connection-navidrome">Navidrome</span>
         <span class="connection" id="connection-search">Поиск</span>
       </div>
-      <span class="version-label">v0.0.40</span>
+      <span class="version-label">v0.0.41</span>
       <button class="icon-button" id="settings-open" aria-label="Настройки" aria-expanded="false" aria-controls="settings-panel" title="Настройки">⚙</button>
     </div>
   </header>
@@ -26,7 +26,6 @@
     <button class="tab-button" role="tab" id="tab-queue" data-tab="queue" aria-controls="queue-view" aria-selected="true">Очередь</button>
     <button class="tab-button" role="tab" id="tab-wave" data-tab="wave" aria-controls="wave-view" aria-selected="false" tabindex="-1">Волна</button>
     <button class="tab-button" role="tab" id="tab-playlists" data-tab="playlists" aria-controls="playlists-view" aria-selected="false" tabindex="-1">Плейлисты</button>
-    <button class="tab-button" role="tab" id="tab-lastfm" data-tab="lastfm" aria-controls="lastfm-view" aria-selected="false" tabindex="-1">Рекомендации</button>
   </nav>
 
   <section id="queue-view" role="tabpanel" aria-labelledby="tab-queue">
@@ -68,15 +67,16 @@
       <div><h2>Волна</h2><p>Новые треки, похожие на то, что вы слушаете</p></div>
     </div>
     <form class="card recommendation-controls" id="wave-form">
-      <div class="lastfm-query-grid">
+      <div class="wave-grid">
         <label>Волна<select id="wave-kind">
           <option value="">Моя волна</option>
         </select></label>
         <label id="wave-artist-field" hidden>Исполнитель<input id="wave-artist" maxlength="300" autocomplete="off"></label>
         <label id="wave-title-field" hidden>Название трека<input id="wave-title" maxlength="300" autocomplete="off"></label>
+        <label id="wave-tag-field" hidden>Тег<input id="wave-tag" maxlength="100" autocomplete="off" placeholder="русский рок, chill, для бега"></label>
       </div>
       <p class="form-note" id="wave-kind-note" hidden></p>
-      <div class="lastfm-query-grid">
+      <div class="wave-grid">
         <label>Что подбирать<select id="wave-level">
           <option value="known">Известное — быстрее находится</option>
           <option value="mixed">Вперемешку</option>
@@ -101,7 +101,7 @@
           <button class="text-button" type="button" id="wave-mix-even">Поровну</button>
         </div>
       </fieldset>
-      <div class="lastfm-buttons">
+      <div class="form-buttons">
         <button class="primary" id="wave-load">Подобрать треки</button>
         <button class="secondary" type="button" id="wave-start-find">Подобрать и найти</button>
         <button class="secondary" type="button" id="wave-start-download">Подобрать, найти и скачать</button>
@@ -111,12 +111,14 @@
     <div class="card wave-autofill">
       <label class="toggle-row"><span>Пополнять «Мою волну» автоматически<small id="wave-autofill-state"></small></span><input id="wave-autofill" type="checkbox"></label>
     </div>
-    <details class="card lastfm-config" id="wave-config">
+    <details class="card fold" id="wave-config">
       <summary>Исполнители и история · <span id="wave-config-state"></span></summary>
       <label class="wave-artists">Исполнители для пробной волны «По списку исполнителей», по одному на строку. На «Мою волну» список не влияет<textarea id="wave-artists" spellcheck="false"></textarea></label>
       <label class="wave-artists">«Моя волна»: доля прослушиваний, остальное — избранное, %<input id="wave-history-share" type="number" min="0" max="100" step="5" value="60"></label>
       <p class="form-note" id="wave-share-note"></p>
-      <div class="lastfm-buttons wave-buttons">
+      <label class="wave-artists">«Моя волна»: доля песен из вашей библиотеки, которые вы ещё ни разу не слушали, %<input id="wave-unheard-share" type="number" min="0" max="100" step="5" value="25"></label>
+      <p class="form-note">Они ставятся между новыми и не скачиваются. При 25% в каждой порции из 15 треков таких песен до 4.</p>
+      <div class="form-buttons wave-buttons">
         <button class="secondary" type="button" id="wave-save">Сохранить</button>
         <button class="secondary" type="button" id="wave-import">Загрузить историю прослушиваний</button>
         <button class="text-button" type="button" id="wave-clear" hidden>Удалить загруженную историю</button>
@@ -150,7 +152,7 @@
       <div id="wave-run-items" class="card"></div>
     </div>
     <p id="wave-sources" class="form-note"></p>
-    <details id="wave-log" class="card lastfm-config" hidden>
+    <details id="wave-log" class="card fold" hidden>
       <summary></summary>
       <ol></ol>
       <details id="wave-variants">
@@ -166,62 +168,6 @@
     </div>
     <div id="playlist-list" class="card"></div>
     <div id="playlist-detail" hidden></div>
-  </section>
-
-  <section id="lastfm-view" role="tabpanel" aria-labelledby="tab-lastfm" hidden>
-    <div class="section-head view-head">
-      <div><h2>Рекомендации</h2><p>По вашим прослушиваниям Last.fm, похожим исполнителям и тегам</p></div>
-    </div>
-    <details class="card lastfm-config" id="lastfm-config">
-      <summary><span id="lastfm-connection">Last.fm</span></summary>
-      <form id="lastfm-form">
-        <label>API key<input name="api_key" autocomplete="off"></label>
-        <label>Shared Secret<input name="shared_secret" type="password" autocomplete="new-password"></label>
-        <label>Имя пользователя Last.fm<input name="username" autocomplete="off" placeholder="Заполнится после подключения"></label>
-        <div class="lastfm-buttons">
-          <button class="secondary" type="submit">Сохранить доступ</button>
-          <button class="primary" type="button" id="lastfm-connect">Подключить Last.fm</button>
-          <button class="primary" type="button" id="lastfm-finish" hidden>Я разрешил доступ · завершить</button>
-          <button class="text-button" type="button" id="lastfm-disconnect" hidden>Отключить аккаунт</button>
-        </div>
-      </form>
-      <p class="form-note">Ключ и секрет берутся на странице <a href="https://www.last.fm/api/account" target="_blank" rel="noopener">API-аккаунта Last.fm</a> и хранятся в базе приложения.</p>
-    </details>
-    <form class="card recommendation-controls" id="recommendation-form">
-      <div class="lastfm-query-grid">
-        <label>Список<select id="lastfm-mode">
-          <option value="top_tracks">Похожие на мои топ-треки</option>
-          <option value="recent_tracks">Похожие на недавние прослушивания</option>
-          <option value="loved_tracks">Похожие на любимые треки</option>
-          <option value="top_artists">Треки похожих исполнителей из моего чарта</option>
-          <option value="genre_tracks">Треки по жанру или тегу</option>
-          <option value="genre_artists">Исполнители по жанру или тегу</option>
-          <option value="similar_artist">Похожие на исполнителя</option>
-          <option value="similar_track">Похожие на трек</option>
-        </select></label>
-        <label id="period-field">Период чарта<select id="lastfm-period">
-          <option value="overall">За всё время</option><option value="12month">12 месяцев</option><option value="6month">6 месяцев</option>
-          <option value="3month">3 месяца</option><option value="1month">Месяц</option><option value="7day">Неделя</option>
-        </select></label>
-        <label id="genre-field" hidden>Жанр или тег<input id="genre-query" placeholder="trip hop, jazz, shoegaze"></label>
-        <label id="artist-field" hidden>Исполнитель<input id="similar-artist"></label>
-        <label id="track-field" hidden>Трек<input id="similar-query"></label>
-        <label>Количество<input id="lastfm-limit" type="number" min="1" max="50" value="25"></label>
-      </div>
-      <button id="load-recommendations" class="primary">Показать рекомендации</button>
-    </form>
-    <div id="recommendation-block" hidden>
-      <div class="section-head recommendation-head">
-        <label class="check-all"><input type="checkbox" id="recommendation-all" checked><strong id="recommendation-caption"></strong></label>
-        <div class="queue-actions">
-          <button id="save-recommendations" class="secondary">Сохранить плейлистом</button>
-          <button id="stage-recommendations" class="secondary">Отложить в очередь</button>
-          <button id="queue-recommendations" class="primary">Искать и скачивать</button>
-        </div>
-      </div>
-      <div id="recommendation-results" class="card"></div>
-    </div>
-    <div id="recommendation-message" class="empty" role="status">Выберите список и нажмите «Показать рекомендации»</div>
   </section>
 
   <div class="wave-logs">

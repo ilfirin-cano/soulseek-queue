@@ -299,12 +299,12 @@ def test_my_wave_tells_when_tracks_became_new(client, plays, fill, monkeypatch):
 def test_rarity_is_kept_per_wave(client, plays, orders, fill):
     headers = {"X-API-Key": client.post("/api/access-key").json["key"]}
     levels = lambda: {item["kind"]: item["level"] for item in client.get("/api/v1/waves", headers=headers).json["waves"]}  # noqa: E731
-    assert levels() == {"wave": "known", "starred": "known", "precise": "known", "track": "known", "artist": "known"}
+    assert levels() == {"wave": "known", "starred": "known", "precise": "known", "track": "known", "artist": "known", "tag": "known"}
     assert client.put("/api/v1/waves/wave", json={"level": "rare"}, headers=headers).json["level"] == "rare"
     assert client.put("/api/v1/waves/track", json={"level": "mixed"}, headers=headers).status_code == 200
     assert client.put("/api/v1/waves/other", json={"level": "mixed"}, headers=headers).status_code == 400
     assert client.put("/api/v1/waves/wave", json={"level": "x"}, headers=headers).status_code == 400
-    assert levels() == {"wave": "rare", "starred": "known", "precise": "known", "track": "mixed", "artist": "known"}
+    assert levels() == {"wave": "rare", "starred": "known", "precise": "known", "track": "mixed", "artist": "known", "tag": "known"}
     fill(1)
     autofill.check()
     client.post("/api/v1/wave", json={"about": {"kind": "track", "artist": "Кино", "title": "Ночь"}}, headers=headers)
@@ -372,7 +372,7 @@ def test_connections_are_reported_separately(client, slskd, monkeypatch):
 
 
 def test_unused_addresses_are_gone(client):
-    for path in ("/api/lastfm/playlists", "/api/lastfm/playlists/recent-tracks", "/api/health/queue"):
+    for path in ("/api/lastfm/playlists", "/api/lastfm/config", "/api/health/queue"):
         assert client.get(path).status_code == 404
     assert client.get("/api/control").status_code == 405
     assert settings()["wave_autofill"] == "true"

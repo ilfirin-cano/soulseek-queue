@@ -20,11 +20,6 @@ DEFAULTS = {
     "fast_search": os.environ.get("FAST_SEARCH", "true").lower() == "true",
     # Брать MP3 320, а FLAC — только если он скачается намного быстрее.
     "prefer_mp3": os.environ.get("PREFER_MP3", "true").lower() == "true",
-    "lastfm_api_key": os.environ.get("LASTFM_API_KEY", ""),
-    "lastfm_shared_secret": os.environ.get("LASTFM_SHARED_SECRET", ""),
-    "lastfm_username": os.environ.get("LASTFM_USERNAME", ""),
-    "lastfm_session_key": "",
-    "lastfm_auth_token": "",
     # Подключение из интерфейса; пока оно пустое, действуют переменные NAVIDROME_*.
     "navidrome_url": "", "navidrome_username": "", "navidrome_password": "", "navidrome_enabled": "true",
     # Хеш ключа, с которым плеер обращается к /api/v1; сам ключ не хранится.
@@ -33,6 +28,8 @@ DEFAULTS = {
     "wave_history_share": "60",
     # Запас «Моей волны», наибольший процент уже прослушанных треков и песен самого исполнителя в волне по нему.
     "wave_stock": "10", "wave_familiar": "33", "wave_own_share": "25",
+    # Сколько процентов порции «Моей волны» — ни разу не прослушанные песни библиотеки.
+    "wave_unheard": "25",
     # Свои доли источников у отдельных видов волн: {"artist": {"yandex": 100}}.
     "wave_kind_shares": "{}",
     # Доли треков для «Всех источников», в процентах.
@@ -96,8 +93,6 @@ PERSONAL_PLAYLISTS = {WAVE_PLAYLIST_ID: WAVE_NAME, **REQUESTS, DOWNLOADS_PLAYLIS
 PERSONAL_SETTINGS = (
     "wave_forgotten_at", "wave_last_heard", "wave_autofill_tries", "wave_autofill_at", "wave_autofill_portion",
     "wave_run", "wave_from")
-RECENT_PLAYLIST_ID = "recent_tracks"
-RECENT_PLAYLIST_NAME = "Похожие на недавние прослушивания"
 # Перенос готового файла повторяется с растущей паузой, примерно в течение суток.
 MAX_MOVE_ATTEMPTS = 34
 

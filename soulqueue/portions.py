@@ -59,6 +59,13 @@ def add(portion_id, items):
             known = db.execute("""SELECT ri.track_id,COALESCE(NULLIF(t.local_path,''),ri.local_path) AS path
                 FROM recommendation_items ri LEFT JOIN tracks t ON t.id=ri.track_id WHERE ri.id=?""", (item["id"],)).fetchone()
             path = known["path"] if known else None
+            if item.get("library_path"):
+                # Песня библиотеки ждёт своего места в плейлисте: его выбирает library.release.
+                db.execute("""INSERT INTO wave_portion_items(portion_id,artist,title,source,file_at,navidrome_id,library_path,library_playlist)
+                    VALUES(?,?,?,?,?,?,?,(SELECT playlist_id FROM recommendation_items WHERE id=?))""",
+                           (portion_id, item["artist"], item["title"], item.get("source") or "", now, item["navidrome_id"],
+                            item["library_path"], item["id"]))
+                continue
             db.execute("""INSERT INTO wave_portion_items(portion_id,artist,title,source,track_id,path,file_at)
                 VALUES(?,?,?,?,?,?,?)""", (portion_id, item["artist"], item["title"], item.get("source") or "",
                                            known["track_id"] if known else None, path, now if path else None))
@@ -128,6 +135,8 @@ def _state(row, now):
         if now - (row["file_at"] or now) > INDEX_SECONDS:
             return "failed", "Файл скачан, но Navidrome его не видит"
         return "indexing", None
+    if row["library_path"] and not row["path"]:
+        return "waiting", None
     if not row["status"]:
         return "removed", "Файл удалён" if row["path"] else "Удалён из очереди"
     if row["status"] == "downloaded":

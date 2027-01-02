@@ -113,7 +113,6 @@ function openTab(name) {
     tab.tabIndex = selected ? 0 : -1;
     $(`#${tab.dataset.tab}-view`).hidden = !selected;
   }
-  if (name === 'lastfm') loadLastfmConfig();
   if (name === 'wave') act(null, loadWaveConfig);
   if (name === 'playlists') showPlaylists();
   if (name === 'queue') refresh();
@@ -536,7 +535,7 @@ async function showPlaylists() {
     const {playlists} = await api('/api/playlists');
     $('#playlist-list').innerHTML = playlists.map(item => `<div class="row" data-playlist="${esc(item.id)}"><button class="playlist-link">${esc(item.title || item.name)}</button>
       <span class="badge">${item.downloaded_count} скачано · ${item.recommendation_count} в списке</span></div>`).join('')
-      || '<div class="empty">Плейлистов пока нет. Получите рекомендации и сохраните их плейлистом.</div>';
+      || '<div class="empty">Плейлистов пока нет. Они появятся, когда вы начнёте волну.</div>';
   } catch (error) {
     $('#playlist-list').innerHTML = `<div class="empty">${esc(error.message)}</div>`;
   }
@@ -698,6 +697,7 @@ async function loadWaveConfig() {
   waveArtistsSaved = saved;
   waveSeeds = config.seeds;
   if (document.activeElement !== $('#wave-history-share')) $('#wave-history-share').value = config.history_share;
+  if (document.activeElement !== $('#wave-unheard-share')) $('#wave-unheard-share').value = config.unheard_share;
   showWaveShare();
   showAutofill(config.autofill);
   $('#wave-config-state').textContent = [plural(config.artists.length, 'исполнитель', 'исполнителя', 'исполнителей'),
@@ -715,7 +715,8 @@ function waveMessage(text) {
 }
 $('#wave-save').onclick = event => act(event.currentTarget, async () => {
   const names = $('#wave-artists').value.split('\n').map(name => name.trim()).filter(Boolean);
-  const {artists} = await api('/api/wave/config', {method: 'PUT', body: {artists: names, history_share: $('#wave-history-share').value}});
+  const {artists} = await api('/api/wave/config', {method: 'PUT', body: {artists: names, history_share: $('#wave-history-share').value,
+    unheard_share: $('#wave-unheard-share').value}});
   $('#wave-artists').value = waveArtistsSaved = artists.join('\n');
   toast('Настройки волны сохранены');
   await loadWaveConfig();
@@ -867,7 +868,7 @@ function showWaveKinds(kinds) {
 }
 $('#wave-kind').onchange = () => {
   const chosen = waveKinds.find(({kind}) => kind && kind === $('#wave-kind').value);
-  for (const name of ['artist', 'title']) {
+  for (const name of ['artist', 'title', 'tag']) {
     const shown = Boolean(chosen?.asks.includes(name));
     $(`#wave-${name}-field`).hidden = !shown;
     $(`#wave-${name}`).required = shown;
@@ -877,7 +878,7 @@ $('#wave-kind').onchange = () => {
 };
 function waveAbout() {
   const kind = $('#wave-kind').value;
-  return kind ? {about: {kind, artist: $('#wave-artist').value, title: $('#wave-title').value}} : {};
+  return kind ? {about: {kind, artist: $('#wave-artist').value, title: $('#wave-title').value, tag: $('#wave-tag').value}} : {};
 }
 const waveOptions = () => ({...waveAbout(), limit: $('#wave-limit').value, level: $('#wave-level').value, source: $('#wave-source').value,
   ...($('#wave-source').value === 'all' && mix.shares ? {source_shares: mix.shares} : {})});
@@ -1049,137 +1050,6 @@ const sendWave = download => event => act(event.currentTarget, async () => {
 $('#wave-find').onclick = sendWave(false);
 $('#wave-download').onclick = sendWave(true);
 
-/* Last.fm */
-const lastfmForm = $('#lastfm-form');
-let lastfmLoaded = false;
-async function loadLastfmConfig() {
-  try {
-    const config = await api('/api/lastfm/config');
-    $('#lastfm-connection').textContent = config.connected ? `Last.fm: ${config.username}` : 'Last.fm не подключён · настроить доступ';
-    if (!lastfmLoaded || config.connected) $('#lastfm-config').open = !config.connected;
-    lastfmLoaded = true;
-    lastfmForm.reset();
-    lastfmForm.elements.api_key.placeholder = config.api_key_set ? 'Сохранён · введите новый для замены' : '';
-    lastfmForm.elements.shared_secret.placeholder = config.secret_set ? 'Сохранён · введите новый для замены' : '';
-    lastfmForm.elements.username.value = config.username || '';
-    $('#lastfm-finish').hidden = !config.auth_pending;
-    $('#lastfm-connect').hidden = config.connected;
-    $('#lastfm-disconnect').hidden = !config.connected;
-  } catch (error) {
-    toast(error.message, true);
-  }
-}
-lastfmForm.onsubmit = event => {
-  event.preventDefault();
-  act(lastfmForm.querySelector('[type=submit]'), async () => {
-    await api('/api/lastfm/config', {method: 'PUT', body: Object.fromEntries(new FormData(lastfmForm))});
-    toast('Доступ Last.fm сохранён');
-    await loadLastfmConfig();
-  });
-};
-$('#lastfm-connect').onclick = event => {
-  /* Окно открывается сразу, иначе браузер посчитает его всплывающей рекламой. */
-  const popup = window.open('about:blank', 'lastfm-auth');
-  act(event.currentTarget, async () => {
-    try {
-      const {url} = await api('/api/lastfm/auth/start', {method: 'POST'});
-      if (popup) popup.location = url; else location.href = url;
-      $('#lastfm-finish').hidden = false;
-      toast('Разрешите доступ на странице Last.fm и вернитесь сюда');
-    } catch (error) {
-      popup?.close();
-      throw error;
-    }
-  });
-};
-$('#lastfm-finish').onclick = event => act(event.currentTarget, async () => {
-  const result = await api('/api/lastfm/auth/complete', {method: 'POST'});
-  toast(`Last.fm подключён: ${result.username}`);
-  await loadLastfmConfig();
-});
-$('#lastfm-disconnect').onclick = event => act(event.currentTarget, async () => {
-  if (!await ask({title: 'Отключить аккаунт Last.fm?', text: 'Ключ и секрет сохранятся, подключить аккаунт можно снова.', ok: 'Отключить'})) return;
-  await api('/api/lastfm/session', {method: 'DELETE'});
-  toast('Last.fm отключён');
-  await loadLastfmConfig();
-});
-
-/* Рекомендации */
-let recommendations = [], recommendationRequest = {};
-const mode = $('#lastfm-mode');
-function updateRecommendationFields() {
-  $('#period-field').hidden = !['top_tracks', 'top_artists'].includes(mode.value);
-  $('#genre-field').hidden = !mode.value.startsWith('genre_');
-  $('#artist-field').hidden = !mode.value.startsWith('similar_');
-  $('#track-field').hidden = mode.value !== 'similar_track';
-}
-mode.onchange = updateRecommendationFields;
-function recommendationMessage(text) {
-  $('#recommendation-block').hidden = Boolean(text);
-  $('#recommendation-message').hidden = !text;
-  $('#recommendation-message').textContent = text;
-}
-$('#recommendation-form').onsubmit = event => {
-  event.preventDefault();
-  const similarTrack = mode.value === 'similar_track', artist = $('#similar-artist').value.trim();
-  recommendationRequest = {
-    mode: mode.value, period: $('#lastfm-period').value, limit: $('#lastfm-limit').value,
-    query: mode.value.startsWith('genre_') ? $('#genre-query').value.trim() : similarTrack ? $('#similar-query').value.trim() : artist,
-    artist: similarTrack ? artist : '',
-  };
-  recommendationMessage('Обращаюсь к Last.fm…');
-  act($('#load-recommendations'), async () => {
-    try {
-      recommendations = (await api('/api/lastfm/recommendations', {method: 'POST', body: recommendationRequest})).items || [];
-    } catch (error) {
-      return recommendationMessage(error.message);
-    }
-    if (!recommendations.length) return recommendationMessage('Last.fm не вернул рекомендаций для этого запроса');
-    $('#recommendation-results').innerHTML = recommendations.map((item, index) => `<label class="recommendation-row"><input type="checkbox" data-index="${index}" checked>
-      <span>${esc([item.artist, item.title].filter(Boolean).join(' — '))}</span>
-      <span class="recommendation-source">${esc(item.source || 'Last.fm')}${item.match ? ` · ${Math.round(Number(item.match) * 100)}%` : ''}</span>
-      ${/^https?:/.test(item.url || '') ? `<a href="${esc(item.url)}" target="_blank" rel="noopener">Last.fm ↗</a>` : ''}</label>`).join('');
-    selectionChanged();
-    recommendationMessage('');
-  });
-};
-const recommendationBoxes = () => [...document.querySelectorAll('#recommendation-results input')];
-const selectedRecommendations = () => recommendationBoxes().filter(box => box.checked).map(box => recommendations[box.dataset.index]);
-function selectionChanged() {
-  const count = selectedRecommendations().length, all = $('#recommendation-all');
-  $('#recommendation-caption').textContent = `Выбрано ${count} из ${recommendations.length}`;
-  all.checked = count === recommendations.length;
-  all.indeterminate = count > 0 && !all.checked;
-  for (const id of ['#save-recommendations', '#stage-recommendations', '#queue-recommendations']) $(id).disabled = !count;
-}
-$('#recommendation-results').onchange = selectionChanged;
-$('#recommendation-all').onchange = event => {
-  recommendationBoxes().forEach(box => { box.checked = event.target.checked; });
-  selectionChanged();
-};
-const transfer = start => event => act(event.currentTarget, async () => {
-  const items = selectedRecommendations();
-  const result = await api('/api/tracks', {method: 'POST', body: {
-    tracks: items.map(item => [item.artist, item.title].filter(Boolean).join(' - ')).join('\n'),
-    recommendation_ids: items.map(item => item.id || null), download: true, start,
-  }});
-  toast(`${start ? 'Добавлено' : 'Отложено'}: ${tracksWord(result.added)}${result.skipped ? ` · уже есть: ${result.skipped}` : ''}`);
-  openTab('queue');
-});
-$('#queue-recommendations').onclick = transfer(true);
-$('#stage-recommendations').onclick = transfer(false);
-$('#save-recommendations').onclick = event => {
-  act(event.currentTarget, async () => {
-    const name = await ask({title: 'Сохранить плейлистом', ok: 'Сохранить', field: 'Название', value: mode.selectedOptions[0].textContent});
-    if (!name) return;
-    const result = await api('/api/playlists', {method: 'POST', body: {...recommendationRequest, name, items: selectedRecommendations()}});
-    toast(`Плейлист «${result.name}» сохранён`);
-    openTab('playlists');
-    await openPlaylist(result.playlist_id);
-  });
-};
-
-updateRecommendationFields();
 (async function poll() {
   if (!document.hidden) {
     await refresh();

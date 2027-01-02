@@ -100,7 +100,7 @@ def test_share_of_the_artists_own_songs(client, answers, monkeypatch, percent, p
 
 def test_settings_describe_themselves_and_change_together(client, api):
     answer = api("GET", "/settings")
-    assert values(answer) == {"stock": 10, "history_share": 60, "familiar": 33, "slots": 5,
+    assert values(answer) == {"stock": 10, "history_share": 60, "familiar": 33, "unheard": 25, "slots": 5,
                               "source_shares": {"yandex": 25, "deezer": 25, "listenbrainz": 25, "youtube": 25}}
     assert answer.json["editable"] and all(row["title"] and row["hint"] and "default" in row for row in answer.json["settings"])
     changed = api("PATCH", "/settings", {"stock": 50, "source_shares": {"yandex": 30, "deezer": 10}})
@@ -116,7 +116,7 @@ def test_one_wave_has_its_own_settings(client, api, answers):  # noqa: F811
     catalog = api("GET", "/waves").json
     assert catalog["editable"] and [row["id"] for row in catalog["sources"]] == list(sources.NAMES) and catalog["source_shares"]["yandex"] == 25
     assert {item["kind"]: item.get("own_share") for item in catalog["waves"]} == {
-        "wave": None, "starred": None, "precise": None, "track": None, "artist": 25}
+        "wave": None, "starred": None, "precise": None, "track": None, "artist": 25, "tag": None}
     saved = api("PUT", "/waves/track", {"source_shares": {"youtube": 100}, "level": "rare"}).json
     assert saved["source_shares"] == {"yandex": 0, "deezer": 0, "listenbrainz": 0, "youtube": 100} and saved["level"] == "rare"
     for kind, bad in (("track", {"own_share": 50}), ("artist", {"own_share": 200, "level": "rare"}), ("track", {"source_shares": {"x": 1}}), ("track", {})):

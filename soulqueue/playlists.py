@@ -9,14 +9,17 @@ import time
 import uuid
 
 from . import navidrome, state, waves
-from .config import (AUDIO_EXTS, DOWNLOAD_DESTINATION_PATH, DOWNLOADS_PLAYLIST_ID, DOWNLOADS_PLAYLIST_NAME,
-                     NAVIDROME_MUSIC_PATH, NAVIDROME_PLAYLIST_PATH, RECENT_PLAYLIST_ID, RECENT_PLAYLIST_NAME, REQUEST_NAME,
-                     STATUS_GROUPS, WAVE_PLAYLIST_ID, is_request, personal_id, split_playlist, sql_list, sql_requests)
+from .config import (AUDIO_EXTS, DOWNLOAD_DESTINATION_PATH, DOWNLOADING, DOWNLOADS_PLAYLIST_ID, DOWNLOADS_PLAYLIST_NAME,
+                     NAVIDROME_MUSIC_PATH, NAVIDROME_PLAYLIST_PATH, REQUEST_NAME, RUNNING_SEARCHES, STATUS_GROUPS, WAVE_PLAYLIST_ID,
+                     is_request, personal_id, split_playlist, sql_list, sql_requests)
 from .db import as_person, connect, person, save_settings, settings
 
 log = logging.getLogger("soulqueue")
 playlist_sync_lock = threading.Lock()
 playlist_seed_lock = threading.Lock()
+WAITING = tuple(status for status in STATUS_GROUPS["waiting"] if status != "staged")
+# Найденный трек, которому разрешено скачиваться, тоже в работе: он ждёт, пока докачаются первые треки волны.
+UNFINISHED = f"(t.status IN {sql_list((*WAITING, *RUNNING_SEARCHES, *DOWNLOADING))} OR t.status='found' AND t.download_enabled=1)"
 
 
 def own_id(base):
@@ -37,32 +40,9 @@ def is_downloads(playlist_id):
     return split_playlist(playlist_id)[0] == DOWNLOADS_PLAYLIST_ID
 
 
-def recommendation_item_id(item, playlist_id=RECENT_PLAYLIST_ID):
+def recommendation_item_id(item, playlist_id):
     key = "\0".join((playlist_id, item.get("artist", "").strip().casefold(), item.get("title", "").strip().casefold()))
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
-
-
-def recommendation_playlist_name(body):
-    custom = str(body.get("name", "")).strip()
-    if custom:
-        return custom[:120]
-    mode = str(body.get("mode", "top_tracks"))
-    period_names = {"overall": "за всё время", "12month": "за 12 месяцев", "6month": "за 6 месяцев",
-                    "3month": "за 3 месяца", "1month": "за месяц", "7day": "за неделю"}
-    period = period_names.get(str(body.get("period", "overall")), str(body.get("period", "overall")))
-    query = str(body.get("query", "")).strip()
-    artist = str(body.get("artist", "")).strip()
-    names = {
-        "recent_tracks": RECENT_PLAYLIST_NAME,
-        "top_tracks": f"Похожие на топ-треки {period}",
-        "loved_tracks": "Похожие на любимые треки",
-        "top_artists": f"Треки похожих исполнителей {period}",
-        "genre_tracks": f"Треки по тегу {query}",
-        "genre_artists": f"Исполнители по тегу {query}",
-        "similar_artist": f"Похожие на исполнителя {query}",
-        "similar_track": f"Похожие на {artist} — {query}",
-    }
-    return names.get(mode, "Рекомендации Last.fm")[:120]
 
 
 def unique_playlist_name(name, playlist_id=None):
@@ -113,16 +93,17 @@ def order_again(items):
         db.executemany("UPDATE recommendation_items SET track_id=NULL,local_path=NULL WHERE id=?", [(item["id"],) for item in items])
 
 
-def store_recent_recommendations(items):
-    stored = store_recommendation_playlist(items, RECENT_PLAYLIST_ID, RECENT_PLAYLIST_NAME, RECENT_PLAYLIST_ID)
-    sync_navidrome_playlist()
-    return stored
+def outside(path):
+    """Лежит ли песня библиотеки вне папки плейлистов: её файла сервис не видит, за него отвечает Navidrome."""
+    return str(path or "").startswith("../")
 
 
 def library_file(relative):
     """Путь к файлу библиотеки по сохранённому относительному пути или None."""
     if not relative:
         return None
+    if outside(relative):
+        return relative
     for value in (DOWNLOAD_DESTINATION_PATH, NAVIDROME_MUSIC_PATH):
         if not value:
             continue
@@ -191,7 +172,7 @@ def _playlist_entries(playlist_id):
     entries = []
     for row in rows:
         candidate = (root / pathlib.PurePosixPath(row["path"])).resolve()
-        if candidate.is_relative_to(root) and candidate.is_file():
+        if outside(row["path"]) or candidate.is_relative_to(root) and candidate.is_file():
             item = dict(row)
             item["available"] = True
             entries.append(item)
@@ -310,10 +291,6 @@ def _write_navidrome_playlist():
         os.replace(temporary, output)
         changed = True
         log.info("Updated Navidrome playlist %s with %d tracks", playlist["id"], max(0, content.count("#EXTINF:")))
-    legacy_output = playlist_dir / "Last.fm - Recent recommendations.m3u"
-    if legacy_output.exists() and RECENT_PLAYLIST_NAME != legacy_output.stem:
-        legacy_output.unlink(missing_ok=True)
-        changed = True
     return changed
 
 
@@ -407,17 +384,17 @@ def take_saved(playlist_id, items):
         for title, item in wanted.items():
             if row := saved.get(title):
                 db.execute("UPDATE recommendation_items SET local_path=? WHERE id=?", (row["path"], item["id"]))
-                _renew_entry(db, playlist_id, row["path"], row["title"], None)
+                renew_entry(db, playlist_id, row["path"], row["title"], None)
 
 
-def _renew_entry(db, playlist_id, path, title, track_id):
-    """Поставить трек в конец плейлиста как новый, даже если он там уже был."""
+def renew_entry(db, playlist_id, path, title, track_id, navidrome_id=None):
+    """Поставить трек в конец плейлиста как новый, даже если он там уже был. navidrome_id есть только у песен библиотеки."""
     now = time.time()
-    db.execute("""INSERT INTO playlist_entries(playlist_id,position,path,title,track_id,created)
-        VALUES(?,(SELECT COALESCE(MAX(position),0)+1 FROM playlist_entries WHERE playlist_id=?),?,?,?,?)
+    db.execute("""INSERT INTO playlist_entries(playlist_id,position,path,title,track_id,created,navidrome_id)
+        VALUES(?,(SELECT COALESCE(MAX(position),0)+1 FROM playlist_entries WHERE playlist_id=?),?,?,?,?,?)
         ON CONFLICT(playlist_id,path) DO UPDATE SET position=excluded.position,title=excluded.title,track_id=excluded.track_id,
-            created=excluded.created,fresh_from=excluded.created,heard_at=NULL,removed_at=NULL,skipped_at=NULL""",
-               (playlist_id, playlist_id, path, title, track_id, now))
+            created=excluded.created,navidrome_id=excluded.navidrome_id,fresh_from=excluded.created,heard_at=NULL,removed_at=NULL,skipped_at=NULL""",
+               (playlist_id, playlist_id, path, title, track_id, now, navidrome_id))
 
 
 def request_heard(wave, limit):
@@ -451,11 +428,7 @@ def append_navidrome_playlist_entry(track, local_path):
     normalized_path = path.as_posix()
     try:
         with playlist_sync_lock:
-            playlist_id = track["playlist_id"] or (None if track["recommendation_id"] else DOWNLOADS_PLAYLIST_ID)
-            if not playlist_id:
-                with connect() as db:
-                    row = db.execute("SELECT playlist_id FROM recommendation_items WHERE id=?", (track["recommendation_id"],)).fetchone()
-                playlist_id = row["playlist_id"] if row else RECENT_PLAYLIST_ID
+            playlist_id = track["playlist_id"] or DOWNLOADS_PLAYLIST_ID
             with connect() as db:
                 playlist = db.execute("SELECT name FROM recommendation_playlists WHERE id=?", (playlist_id,)).fetchone()
             if not playlist:
@@ -477,7 +450,7 @@ def append_navidrome_playlist_entry(track, local_path):
                 exists = db.execute("SELECT removed_at,track_id FROM playlist_entries WHERE playlist_id=? AND path=?", (playlist_id, normalized_path)).fetchone()
                 # Убранный после прослушивания трек мог скачаться заново: тогда он снова новый и встаёт в конец.
                 if not exists or exists["removed_at"] and exists["track_id"] != track["id"]:
-                    _renew_entry(db, playlist_id, normalized_path, track["title"], track["id"])
+                    renew_entry(db, playlist_id, normalized_path, track["title"], track["id"])
                 else:
                     db.execute("UPDATE playlist_entries SET title=?,track_id=COALESCE(track_id,?) WHERE playlist_id=? AND path=?",
                                (track["title"], track["id"], playlist_id, normalized_path))

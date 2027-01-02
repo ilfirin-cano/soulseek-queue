@@ -7,7 +7,8 @@ import re
 import shutil
 import threading
 
-from .config import DOWNLOAD_DESTINATION_PATH, RECENT_PLAYLIST_NAME, SLSKD_DOWNLOADS_PATH, is_request, split_playlist
+from . import library
+from .config import DOWNLOAD_DESTINATION_PATH, SLSKD_DOWNLOADS_PATH, is_request, split_playlist
 from .db import connect, get_track, update_track
 from .playlists import append_navidrome_playlist_entry, downloads_folder, files_folder
 
@@ -77,7 +78,10 @@ def remove_empty_folders(folder):
 def move_completed_file(track, transfer=None):
     with file_move_lock:
         fresh = get_track(track["id"])
-        return _move_completed_file_locked(fresh, transfer) if fresh else None
+        moved = _move_completed_file_locked(fresh, transfer) if fresh else None
+    if moved and fresh["playlist_id"]:
+        library.release(fresh["playlist_id"])
+    return moved
 
 
 def _move_completed_file_locked(track, transfer=None):
@@ -96,7 +100,7 @@ def _move_completed_file_locked(track, transfer=None):
     if not remote_parts:
         return None
     destination_root = pathlib.Path(DOWNLOAD_DESTINATION_PATH).resolve()
-    folder_name = RECENT_PLAYLIST_NAME if track["recommendation_id"] else None
+    folder_name = None
     if track["playlist_id"]:
         with connect() as db:
             playlist = db.execute("SELECT name FROM recommendation_playlists WHERE id=?", (track["playlist_id"],)).fetchone()

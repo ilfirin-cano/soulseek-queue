@@ -15,7 +15,7 @@ log = logging.getLogger("soulqueue")
 def get_config():
     return jsonify(artists=wave.artists(), history=wave.history_size(), navidrome=navidrome.configured(),
                    navidrome_off=all(navidrome.connection()) and not navidrome.enabled(),
-                   history_share=wave.history_share(), seeds=wave.SEEDS,
+                   history_share=wave.history_share(), unheard_share=prefs.number("unheard"), seeds=wave.SEEDS,
                    source_shares=prefs.source_shares(), sources=list(wave.NAMES.items()),
                    playlist_id=wave.PLAYLIST_ID, playlist_name=wave.PLAYLIST_NAME,
                    kinds=[{"kind": kind.id, "title": kind.title, "note": kind.note, "asks": kind.asks} for kind in wave.KINDS.values()],
@@ -38,9 +38,10 @@ def put_config():
             raise ValueError("Доля песен из прослушиваний — от 0 до 100 процентов.")
         # Сначала проверяется всё, чтобы при ошибке не сохранилась половина настроек.
         shares = prefs.checked_shares(body["source_shares"]) if "source_shares" in body else prefs.source_shares()
+        unheard = prefs.checked_number(prefs.NUMBERS["unheard"], int(body.get("unheard_share", prefs.number("unheard"))))
         names = wave.save_artists(names)
-        save_settings({"wave_history_share": share, "wave_autofill": str(refill).lower()})
-        return jsonify(artists=names, history_share=share, source_shares=prefs.save_shares(shares))
+        save_settings({"wave_history_share": share, "wave_unheard": unheard, "wave_autofill": str(refill).lower()})
+        return jsonify(artists=names, history_share=share, unheard_share=unheard, source_shares=prefs.save_shares(shares))
     except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
 

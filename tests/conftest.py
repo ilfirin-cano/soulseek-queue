@@ -28,6 +28,8 @@ class FakeSlskd:
         self.enqueue_status, self.offline = 201, False
 
     def request(self, method, url, **kwargs):
+        if "/api/v0" not in url:
+            raise requests.ConnectionError("other server")
         path = url.split("/api/v0", 1)[1]
         self.calls.append((method, path))
         if self.offline:

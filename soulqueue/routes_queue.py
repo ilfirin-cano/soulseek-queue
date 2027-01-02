@@ -93,10 +93,7 @@ def add_tracks():
         return jsonify(error="Вставьте хотя бы один трек."), 400
     if len(lines) > 500:
         return jsonify(error="За раз можно добавить не больше 500 треков."), 400
-    ids = body.get("recommendation_ids")
-    ids = ids if isinstance(ids, list) else []
-    items = [{"line": line, "id": str(ids[index]) if index < len(ids) and ids[index] else None}
-             for index, line in enumerate(lines)]
+    items = [{"line": line, "id": None} for line in lines]
     return jsonify(queue_recommendations(items, start=bool(body.get("start", True)), download=bool(body.get("download", True))))
 
 
@@ -248,15 +245,14 @@ def liveness():
 def get_settings():
     cfg = settings()
     cfg["api_key_set"] = bool(cfg.pop("api_key"))
-    cfg["lastfm_api_key_set"] = bool(cfg.pop("lastfm_api_key"))
-    cfg["lastfm_shared_secret_set"] = bool(cfg.pop("lastfm_shared_secret"))
-    for key in ("lastfm_session_key", "lastfm_auth_token", "paused", "wave_artists",
+    for key in ("paused", "wave_artists",
                 "navidrome_url", "navidrome_username", "navidrome_password", "navidrome_enabled", "wave_history_share",
                 "wave_forgotten_at", "wave_log_from", "wave_history_log_from", "api_access_key_hash",
                 "wave_autofill", "wave_last_heard", "wave_autofill_tries", "wave_autofill_at", "wave_autofill_portion",
-                "wave_slots", "wave_stock", "wave_familiar", "wave_own_share", "wave_kind_shares", "wave_run", "wave_from", "wave_levels"):
+                "wave_slots", "wave_stock", "wave_unheard", "wave_familiar", "wave_own_share", "wave_kind_shares", "wave_run", "wave_from", "wave_levels"):
         cfg.pop(key, None)
-    return jsonify(cfg)
+    # В старых базах остались ключи убранного Last.fm.
+    return jsonify({key: value for key, value in cfg.items() if not key.startswith("lastfm_")})
 
 
 @bp.put("/api/settings")

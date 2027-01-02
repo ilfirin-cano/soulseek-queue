@@ -911,7 +911,7 @@ def test_shown_before_names_were_stored(client):
 
 def test_every_wave_is_described_in_one_table(client):
     kinds = client.get("/api/wave/config").get_json()["kinds"]
-    assert [kind["kind"] for kind in kinds] == ["wave", "starred", "precise", "track", "artist", "artists"] == [*(item["kind"] for item in wave.catalog()), "artists"]
+    assert [kind["kind"] for kind in kinds] == ["wave", "starred", "precise", "track", "artist", "tag", "artists"] == [*(item["kind"] for item in wave.catalog()), "artists"]
     assert {kind["kind"]: kind["asks"] for kind in kinds}["track"] == ["artist", "title"]
 
 

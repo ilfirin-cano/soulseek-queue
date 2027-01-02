@@ -3,10 +3,9 @@ import json
 import random
 
 import pytest
-import requests
 
-from soulqueue import lastfm, navidrome, wave, wave_sources as sources, waves
-from soulqueue.db import connect, save_settings
+from soulqueue import navidrome, wave, wave_sources as sources, waves
+from soulqueue.db import connect
 from test_wave import answers, ask, clean, finished, song  # noqa: F401
 from test_wave_request import starred
 
@@ -89,39 +88,6 @@ def test_skipped_artists_come_less_often(client):
             db.execute(f"""INSERT INTO playlist_entries(playlist_id,position,path,title,created,removed_at,{column})
                 VALUES('my_wave',?,?,?,1,2,2)""", (n, str(n), f"{artist} - Песня {n}"))
     assert wave.disliked_artists() == {sources.norm("Мимо"): pytest.approx(.4)}
-
-
-def test_lastfm_is_asked_only_with_a_key(client, answers, monkeypatch):  # noqa: F811
-    heard(client, Кино=7)
-    answers["lastfm"] = [song("Новая", "Песня", match=.9)]
-    ask(client, about=PRECISE)
-    assert "lastfm" not in answers["calls"]
-    save_settings({"lastfm_api_key": "ключ"})
-    assert "Last.fm" in ask(client, about=PRECISE).get_json()["items"][0]["source"]
-    answers["calls"].clear()
-    ask(client, source="all")
-    assert "lastfm" not in answers["calls"]
-
-
-def test_lastfm_answers(monkeypatch):
-    rows = [{"name": "Мама", "artist": {"name": "Louna"}, "match": "0.5", "url": "u"}, {"name": "Мама (cover)", "artist": {"name": "X"}}]
-    monkeypatch.setattr(lastfm, "lastfm_call", lambda method, params: {"similartracks": {"track": rows}})
-    assert sources.lastfm_similar("Кино", "Ночь", None) == [
-        {"artist": "Louna", "title": "Мама", "popularity": None, "url": "u", "match": .5}]
-    response = requests.Response()
-    response.status_code = 403
-
-    def fails(error):
-        def call(method, params):
-            raise error
-        monkeypatch.setattr(lastfm, "lastfm_call", call)
-        return sources.lastfm_similar("Кино", "Другая", None)
-    assert fails(ValueError("Last.fm (6): Track not found")) == []
-    for error, refused in ((ValueError("Last.fm (10): Invalid API key"), True), (requests.HTTPError(response=response), True),
-                           (requests.ConnectionError("x"), False)):
-        with pytest.raises(sources.SourceError) as caught:
-            fails(error)
-        assert caught.value.refused is refused
 
 
 def test_continuation_goes_from_loved_songs_only(client, answers):  # noqa: F811

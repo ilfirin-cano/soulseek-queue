@@ -3,6 +3,7 @@
 Каждый источник получает исполнителя и, если известно, название песни, а возвращает
 список словарей artist, title, popularity (None, если источник её не сообщает).
 """
+import random
 import re
 import threading
 import time
@@ -10,13 +11,13 @@ import unicodedata
 
 import requests
 
-from . import lastfm
-
 TIMEOUT = 5
 CACHE_SECONDS = 24 * 3600
 CACHE_LIMIT = 4000
 DOWN_SECONDS = 300
 USER_AGENT = "SoulseekQueue/1.0"
+# Волна по тегу: столько плейлистов читается у источника, не короче скольких треков и сколько песен из них берётся.
+TAG_PLAYLISTS, TAG_TRACKS, TAG_LIMIT = 4, 10, 150
 LB_ALGORITHM = "session_based_days_9000_session_300_contribution_5_threshold_15_limit_50_skip_30"
 
 UNWANTED = re.compile(
@@ -178,6 +179,15 @@ def yandex_popular(artist, count=20):
     return [track for track in tracks if wanted(artist, track.get("title"), track.get("version"))]
 
 
+def yandex_track(item):
+    """Песня Яндекса в общем виде или None, если она не подходит."""
+    name = yandex_artist(item)
+    if not wanted(name, item.get("title"), item.get("version")):
+        return None
+    likes = max([album.get("likesCount") or 0 for album in item.get("albums") or []], default=0)
+    return {"artist": name, "title": clean_title(item["title"]), "popularity": likes, "url": f"https://music.yandex.ru/track/{item['id']}"}
+
+
 def yandex_similar(artist, title, pick):
     track = None
     if title:
@@ -193,11 +203,8 @@ def yandex_similar(artist, title, pick):
     result = []
     say(f"запрашиваю похожее на «{track['title']}»")
     for item in yandex_get(f"/tracks/{track['id']}/similar").get("similarTracks") or []:
-        name = yandex_artist(item)
-        if wanted(name, item.get("title"), item.get("version")):
-            likes = max([album.get("likesCount") or 0 for album in item.get("albums") or []], default=0)
-            result.append({"artist": name, "title": clean_title(item["title"]), "popularity": likes,
-                           "url": f"https://music.yandex.ru/track/{item['id']}"})
+        if found := yandex_track(item):
+            result.append(found)
     return result
 
 
@@ -381,45 +388,92 @@ def youtube_similar(artist, title, pick):
         if not popular:
             return []
         title = pick(popular[:5])
+    return youtube_found(cached(("youtube", norm(artist), norm(title)), lambda: youtube_radio(artist, title)) or [])
+
+
+def youtube_found(items):
     result = []
-    for item in cached(("youtube", norm(artist), norm(title)), lambda: youtube_radio(artist, title)) or []:
+    for item in items:
         name, song = youtube_track(item)
-        if wanted(name, song) and not UNWANTED.search(item.get("title") or ""):
+        if item.get("videoId") and wanted(name, song) and not UNWANTED.search(item.get("title") or ""):
             result.append({"artist": name, "title": song, "popularity": None,
                            "url": f"https://music.youtube.com/watch?v={item['videoId']}"})
     return result
 
 
-def lastfm_similar(artist, title, pick):
-    """Нужен ключ API, поэтому спрашивается только в точной волне. match — похожесть от 0 до 1."""
-    if not title:
-        return []
+def about_tag(title, tag):
+    """Говорит ли название плейлиста об этом теге. Русские окончания не важны: «Легенды русского рока» — это «русский рок»."""
+    def words(text):
+        plain = "".join(letter for letter in unicodedata.normalize("NFKD", str(text or "").casefold()) if not unicodedata.combining(letter))
+        return [word for word in re.split(r"[\W_]+", plain) if word]
 
-    def load():
-        say(f"запрашиваю похожее на «{title}»")
-        try:
-            data = lastfm.lastfm_call("track.getSimilar", {"artist": artist, "track": title, "autocorrect": 1, "limit": 50})
-        except ValueError as exc:
-            if "(6)" in str(exc):   # Такой песни в Last.fm нет.
-                return []
-            raise SourceError(str(exc), refused=True) from exc
-        except requests.HTTPError as exc:
-            code = exc.response.status_code
-            raise SourceError(f"Last.fm отказал: HTTP {code}", refused=code in (401, 403, 429)) from exc
-        except requests.RequestException as exc:
-            raise SourceError(f"Last.fm: нет соединения ({broken_by(exc)})") from exc
-        return lastfm.lastfm_items(data, "similartracks", "track")
-    result = []
-    for item in cached(("lastfm", norm(artist), norm(title)), load) or []:
-        name, song = lastfm.lastfm_artist_name(item.get("artist")), item.get("name")
-        if wanted(name, song):
-            result.append({"artist": name, "title": clean_title(song), "popularity": None, "url": item.get("url") or "",
-                           "match": min(1, max(0, float(item.get("match") or 0)))})
-    return result
+    def same(word, wanted_word):
+        if len(wanted_word) < 3:
+            return word == wanted_word
+        russian = bool(re.match("[а-я]", wanted_word))
+        stem = wanted_word[:-2] if russian and len(wanted_word) > 5 else wanted_word
+        return word.startswith(stem) and len(word) - len(wanted_word) <= (4 if russian else 3)
+    found, wanted_words = words(title), words(tag)
+    found += [first + second for first, second in zip(found, found[1:])]   # «Lo-Fi» — это и «lofi»
+    if UNWANTED.search(title or "") and not UNWANTED.search(tag):
+        return False
+    return bool(wanted_words) and (all(any(same(word, one) for word in found) for one in wanted_words) or "".join(wanted_words) in found)
+
+
+def yandex_tagged(tag):
+    found = (yandex_get("/search", text=tag, type="playlist", page=0, nocorrect="false").get("playlists") or {}).get("results") or []
+    for one in tag_playlists(found, tag, lambda item: item.get("trackCount")):
+        owner = one.get("uid") or (one.get("owner") or {}).get("uid")
+        rows = yandex_get(f"/users/{owner}/playlists/{one['kind']}").get("tracks") or []
+        yield [track for row in rows if (track := yandex_track(row.get("track") or {}))]
+
+
+def deezer_tagged(tag):
+    for one in tag_playlists(deezer_get("/search/playlist", q=tag, limit=50), tag, lambda item: item.get("nb_tracks")):
+        yield [{"artist": track["artist"]["name"], "title": clean_title(track["title"]), "popularity": track.get("rank"), "url": track.get("link") or ""}
+               for track in deezer_get(f"/playlist/{one['id']}/tracks", limit=200) if wanted(track["artist"]["name"], track["title"])]
+
+
+def youtube_tagged(tag):
+    def search():
+        youtube_limit.wait()
+        return youtube().search(tag, filter="community_playlists")
+
+    def read(playlist_id):
+        youtube_limit.wait()
+        return youtube().get_playlist(playlist_id, limit=100)["tracks"]
+    found = cached(("youtube tag", norm(tag)), lambda: youtube_call(search)) or []
+    for one in tag_playlists(found, tag, lambda item: None):
+        rows = cached(("youtube playlist", one["browseId"]), lambda: youtube_call(lambda: read(one["browseId"]))) or []
+        yield youtube_found(rows)
+
+
+def tag_playlists(found, tag, size):
+    """Несколько случайных плейлистов об этом теге: при каждом подборе разные."""
+    right = [one for one in found if about_tag(one.get("title"), tag) and (size(one) or TAG_TRACKS) >= TAG_TRACKS]
+    say(f"плейлистов с тегом «{tag}»: {len(right)}")
+    return random.sample(right, min(TAG_PLAYLISTS, len(right)))
+
+
+TAGGED = ("yandex", "deezer", "youtube")   # ListenBrainz отдаёт песни по тегу только с личным токеном
+
+
+def tagged(source, tag):
+    """Песни по тегу из открытых плейлистов: сначала те, что есть сразу в нескольких, остальные в случайном порядке."""
+    if source not in TAGGED:
+        say("не ищет песни по тегу")
+        return []
+    say(f"ищу плейлисты с тегом «{tag}»")
+    counts, songs = {}, {}
+    for tracks in globals()[f"{source}_tagged"](tag):
+        for key, item in {track_key(item["artist"], item["title"]): item for item in tracks}.items():
+            counts[key] = counts.get(key, 0) + 1
+            songs.setdefault(key, item)
+    order = sorted(songs, key=lambda key: (-counts[key], random.random()))
+    return [songs[key] for key in order[:TAG_LIMIT]]
 
 
 NAMES = {"yandex": "Яндекс.Музыка", "deezer": "Deezer", "listenbrainz": "ListenBrainz", "youtube": "YouTube Music"}
-LABELS = {**NAMES, "lastfm": "Last.fm"}   # вместе с источником, который нельзя выбрать отдельно
 
 
 def own_songs(source, artist, count=50):

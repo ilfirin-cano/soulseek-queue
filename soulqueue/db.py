@@ -105,7 +105,7 @@ def init_db():
         # без единой записи собрался бы заново из файлов папки. fresh_from — с какого времени трек снова новый.
         existing = {row["name"] for row in db.execute("PRAGMA table_info(playlist_entries)")}
         for name, definition in (("heard_at", "REAL"), ("removed_at", "REAL"), ("fresh_from", "REAL NOT NULL DEFAULT 0"),
-                                 ("skipped_at", "REAL")):
+                                 ("skipped_at", "REAL"), ("navidrome_id", "TEXT")):
             if name not in existing:
                 db.execute(f"ALTER TABLE playlist_entries ADD COLUMN {name} {definition}")
         # Рекомендация не должна ссылаться на удалённую запись очереди: иначе её нельзя добавить снова.
@@ -212,8 +212,11 @@ def _init_wave_portions(db):
         artist TEXT NOT NULL, title TEXT NOT NULL, source TEXT NOT NULL,
         track_id TEXT, path TEXT, file_at REAL, navidrome_id TEXT)""")
     # gone — трек прослушан или пролистан и ушёл из плейлиста волны.
-    if "gone" not in {row["name"] for row in db.execute("PRAGMA table_info(wave_portion_items)")}:
-        db.execute("ALTER TABLE wave_portion_items ADD COLUMN gone INTEGER NOT NULL DEFAULT 0")
+    # library_path — песня библиотеки, которую не нужно скачивать; path у неё появляется, когда она встала в плейлист library_playlist.
+    existing = {row["name"] for row in db.execute("PRAGMA table_info(wave_portion_items)")}
+    for name, definition in (("gone", "INTEGER NOT NULL DEFAULT 0"), ("library_path", "TEXT"), ("library_playlist", "TEXT")):
+        if name not in existing:
+            db.execute(f"ALTER TABLE wave_portion_items ADD COLUMN {name} {definition}")
     db.execute("""CREATE TABLE IF NOT EXISTS wave_requests (
         id TEXT PRIMARY KEY, portion_id TEXT NOT NULL, at REAL NOT NULL)""")
     db.execute("CREATE INDEX IF NOT EXISTS wave_portion_items_portion ON wave_portion_items(portion_id)")

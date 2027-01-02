@@ -6,18 +6,17 @@ import uuid
 
 from flask import Blueprint, jsonify, send_file
 
-from . import playlists, portions, wave, waves
-from .config import RECENT_PLAYLIST_ID, is_request
+from . import library, playlists, portions, wave, waves
+from .config import is_request
 from .db import connect
 from .downloads import retry_track, schedule_download
-from .lastfm import lastfm_recommendations
 from .routes_queue import json_body
 
 bp = Blueprint("playlists", __name__)
 
 
 def given_items(value):
-    """Рекомендации, уже показанные пользователю: сохраняются без нового запроса к Last.fm."""
+    """Рекомендации, уже показанные пользователю. navidrome_id есть у песен, которые уже лежат в библиотеке."""
     if not isinstance(value, list) or len(value) > 200:
         raise ValueError("items должен быть списком до 200 рекомендаций.")
     items = []
@@ -27,7 +26,8 @@ def given_items(value):
             items.append({"artist": str(raw["artist"]).strip()[:300], "title": str(raw.get("title") or "").strip()[:300],
                           "match": raw.get("match") if isinstance(raw.get("match"), (int, float, str)) else None,
                           "source": str(raw.get("source") or "")[:500],
-                          "url": url if url.startswith(("https://", "http://")) else ""})
+                          "url": url if url.startswith(("https://", "http://")) else "",
+                          **({"navidrome_id": str(raw["navidrome_id"])[:200]} if raw.get("navidrome_id") else {})})
     if not items:
         raise ValueError("Выберите хотя бы одну рекомендацию.")
     return items
@@ -42,17 +42,13 @@ def list_all():
 def create():
     try:
         body = json_body()
-        mode = str(body.get("mode", "top_tracks"))
+        mode = str(body.get("mode") or "custom")
         requested_id = str(body.get("playlist_id", "")).strip()
         if requested_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", requested_id):
             raise ValueError("playlist_id должен содержать только латинские буквы, цифры, _ или - (до 80 символов).")
-        given = body.get("items") is not None
-        items = given_items(body["items"]) if given else lastfm_recommendations(body)
-        # Выбранные вручную треки не должны заменить автоматический плейлист недавних прослушиваний.
-        playlist_id = requested_id or (RECENT_PLAYLIST_ID if mode == RECENT_PLAYLIST_ID and not given else str(uuid.uuid4()))
-        name = playlists.recommendation_playlist_name(body)
-        if playlist_id != RECENT_PLAYLIST_ID:
-            name = playlists.unique_playlist_name(name, playlist_id)
+        items = library.resolve(given_items(body.get("items")))
+        playlist_id = requested_id or str(uuid.uuid4())
+        name = playlists.unique_playlist_name(str(body.get("name") or "").strip()[:120] or "Рекомендации", playlist_id)
         if is_request(playlist_id):
             about = wave.checked_about(body.get("about"))
             if about:
@@ -61,6 +57,8 @@ def create():
                 name = playlists.unique_playlist_name(name, playlist_id)
             playlists.start_request(playlist_id, str(body.get("run") or "")[:64], time.time(), about)
         items = playlists.store_recommendation_playlist(items, playlist_id, name, mode)
+        library.attach(items)
+        library.put(playlist_id, items)
         result = {"playlist_id": playlist_id, "name": name, "category": mode, "items": items}
         if body.get("queue"):
             result["queue"] = playlists.queue_recommendations(

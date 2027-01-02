@@ -10,9 +10,10 @@ import logging
 import threading
 import time
 
-from . import navidrome, playlists, portions, prefs, state, wave, waves
-from .config import DOWNLOADING, RUNNING_SEARCHES, STATUS_GROUPS, WAVE_NAME, WAVE_PLAYLIST_ID, sql_list
+from . import library, navidrome, playlists, portions, prefs, state, wave, waves
+from .config import WAVE_NAME, WAVE_PLAYLIST_ID
 from .db import as_person, connect, person, save_settings, settings
+from .playlists import UNFINISHED
 
 log = logging.getLogger("soulqueue")
 PORTION = 15
@@ -28,9 +29,6 @@ SHARED_SECONDS = 600      # столько времени заказ плеер�
 STRAGGLERS = 5
 SKIP_PLAYS = 4            # со стольких прослушиваний подряд по порядку плейлиста видно, что слушают не вперемешку
 FIRST_PLAYS, PLAYS = 1000, 100
-WAITING = tuple(status for status in STATUS_GROUPS["waiting"] if status != "staged")
-# Найденный трек, которому разрешено скачиваться, тоже в работе: он ждёт, пока докачаются первые треки волны.
-UNFINISHED = f"(t.status IN {sql_list((*WAITING, *RUNNING_SEARCHES, *DOWNLOADING))} OR t.status='found' AND t.download_enabled=1)"
 
 RECENT = 20               # из стольких последних прослушанных выбираются отправные точки для волны по запросу
 
@@ -109,19 +107,20 @@ def played_at(song):
 
 
 def read_plays():
-    """Недавние прослушивания в Navidrome: [(путь к файлу, время)]."""
+    """Недавние прослушивания в Navidrome: [(путь к файлу, время, номер песни)]."""
     songs = navidrome.last_played(PLAYS if own().caught_up else FIRST_PLAYS)
     own().caught_up = True
-    return [(song.get("path"), at) for song in songs if (at := played_at(song))]
+    return [(song.get("path"), at, song.get("id")) for song in songs if (at := played_at(song))]
 
 
 def mark_heard(watched, plays):
     """Отметить прослушанные треки плейлиста."""
     last = 0
     with connect() as db:
-        rows = db.execute("SELECT id,path,heard_at,fresh_from FROM playlist_entries WHERE playlist_id=?", (watched.playlist_id,)).fetchall()
+        rows = db.execute("SELECT id,path,heard_at,fresh_from,navidrome_id FROM playlist_entries WHERE playlist_id=?", (watched.playlist_id,)).fetchall()
         for row in rows:
-            at = max((at for path, at in plays if at > row["fresh_from"] and navidrome.same_path(path, row["path"])), default=0)
+            at = max((at for path, at, song in plays if at > row["fresh_from"]
+                      and (navidrome.same_path(path, row["path"]) or song and song == row["navidrome_id"])), default=0)
             last = max(last, at)
             if at and not row["heard_at"]:
                 db.execute("UPDATE playlist_entries SET heard_at=? WHERE id=?", (at, row["id"]))
@@ -155,7 +154,7 @@ def stock(watched):
         row = db.execute(f"""SELECT COUNT(*) AS every,COALESCE(SUM(created>?),0) AS fresh FROM tracks t
             WHERE playlist_id=? AND created>=? AND download_enabled=1 AND {UNFINISHED}""",
                          (time.time() - FRESH_SECONDS, watched.playlist_id, playlists.begun_at(watched.playlist_id))).fetchone()
-    return entries, passed, ready, row["fresh"], row["every"]
+    return entries, passed, ready, row["fresh"] + library.waiting(watched.playlist_id), row["every"]
 
 
 def tidy(watched, entries, passed):
@@ -269,6 +268,7 @@ def saved_requests():
 
 
 def check():
+    library.release(own().mine.playlist_id)   # Последние загрузки могли сорваться, и ждать больше некого.
     if not navidrome.configured():
         return
     lists = [own().mine] if enabled() and exists(own().mine) else []
@@ -290,6 +290,7 @@ def check():
         mark_heard(watched, plays)
         entries, passed, ready, fresh, every = stock(watched)
         tidy(watched, entries, passed)
+        library.drop_missing(entries)
         if watched is own().mine:
             order(ready, fresh, every)
 
@@ -340,6 +341,7 @@ def songs_of(entries, search=False):
     with connect() as db:
         known = dict(db.execute("SELECT path,navidrome_id FROM wave_portion_items WHERE navidrome_id IS NOT NULL ORDER BY id").fetchall())
     songs = {entry["path"]: known[entry["path"]] for entry in entries if entry["path"] in known}
+    songs.update({entry["path"]: entry["navidrome_id"] for entry in entries if entry["navidrome_id"]})
     unknown = {entry["path"]: entry["title"] for entry in entries if entry["path"] not in songs}
     if search and unknown and navidrome.configured():
         songs.update(navidrome.songs_by_path(unknown))
