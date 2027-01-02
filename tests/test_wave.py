@@ -9,6 +9,9 @@ from soulqueue import navidrome, wave, wave_sources as sources
 from soulqueue.db import connect
 
 
+pytestmark = pytest.mark.usefixtures("liked")
+
+
 @pytest.fixture(autouse=True)
 def clean():
     for store in (sources.cache, wave.down, wave.failures):
@@ -182,7 +185,7 @@ def test_bad_arguments_and_empty_start(client, answers):
     assert ask(client, source="x").status_code == 400
     assert ask(client, limit="x").status_code == 400
     client.put("/api/wave/config", json={"artists": []})
-    assert "исполнителей" in ask(client).get_json()["error"]
+    assert "Отметьте любимые песни" in ask(client).get_json()["error"]
 
 
 def test_artist_list(client):
@@ -220,17 +223,18 @@ def test_history_is_replaced_and_deleted(client):
 
 def test_seeds_mix_history_and_artists():
     history = [(f"Из истории {n}", "Песня", n + 3, n) for n in range(50)]
-    seeds = wave.choose_seeds(history, [f"Из списка {n}" for n in range(20)])
+    seeds = wave.choose_seeds(history, [(f"Из списка {n}", "") for n in range(20)])
     assert len(seeds) == wave.SEEDS and sum(title == "Песня" for _, title in seeds) == 18
     assert len({artist for artist, _ in seeds}) == wave.SEEDS == 30
     # Чего не хватает в одной части, добирается из другой.
-    assert sum(title == "Песня" for _, title in wave.choose_seeds(history, ["Один"])) == 29
-    assert sum(title == "Песня" for _, title in wave.choose_seeds(history[:3], [f"Из списка {n}" for n in range(40)])) == 3
-    assert not any(title for _, title in wave.choose_seeds(history, ["Один"], 0))
+    assert sum(title == "Песня" for _, title in wave.choose_seeds(history, [("Один", "")])) == 29
+    assert sum(title == "Песня" for _, title in wave.choose_seeds(history[:3], [(f"Из списка {n}", "") for n in range(40)])) == 3
+    assert not any(title for _, title in wave.choose_seeds(history, [(f"Из списка {n}", "") for n in range(30)], 0))
+    assert sum(title == "Песня" for _, title in wave.choose_seeds(history, [("Один", "")], 0)) == 29
 
 
 def test_rarely_played_songs_are_not_frequent():
-    names = [f"Из списка {n}" for n in range(40)]
+    names = [(f"Из списка {n}", "") for n in range(40)]
     rare = [(f"Из истории {n}", "Песня", 2, n) for n in range(50)]
     # Места частых песен остаются пустыми, недавние и случайные из истории на месте.
     seeds = wave.choose_seeds(rare, names)
@@ -684,7 +688,7 @@ def test_run_errors_are_reported(client, answers):
     assert client.post("/api/wave/start", json={"level": "x"}).status_code == 400
     client.put("/api/wave/config", json={"artists": []})
     state = finished(client, client.post("/api/wave/start", json={}).json["job"])
-    assert "исполнителей" in state["error"]
+    assert "Отметьте любимые песни" in state["error"]
     assert client.get("/api/wave/config").json["running"] is None
 
 
@@ -907,7 +911,7 @@ def test_shown_before_names_were_stored(client):
 
 def test_every_wave_is_described_in_one_table(client):
     kinds = client.get("/api/wave/config").get_json()["kinds"]
-    assert [kind["kind"] for kind in kinds] == ["wave", "starred", "precise", "track", "artist"] == [item["kind"] for item in wave.catalog()]
+    assert [kind["kind"] for kind in kinds] == ["wave", "starred", "precise", "track", "artist", "artists"] == [*(item["kind"] for item in wave.catalog()), "artists"]
     assert {kind["kind"]: kind["asks"] for kind in kinds}["track"] == ["artist", "title"]
 
 

@@ -3,7 +3,7 @@ import logging
 
 from flask import Blueprint, jsonify, request
 
-from . import autofill, navidrome, wave
+from . import autofill, navidrome, prefs, wave
 from .db import save_settings, settings
 from .routes_queue import json_body
 
@@ -16,7 +16,7 @@ def get_config():
     return jsonify(artists=wave.artists(), history=wave.history_size(), navidrome=navidrome.configured(),
                    navidrome_off=all(navidrome.connection()) and not navidrome.enabled(),
                    history_share=wave.history_share(), seeds=wave.SEEDS,
-                   source_shares=wave.source_shares(), sources=list(wave.NAMES.items()),
+                   source_shares=prefs.source_shares(), sources=list(wave.NAMES.items()),
                    playlist_id=wave.PLAYLIST_ID, playlist_name=wave.PLAYLIST_NAME,
                    kinds=[{"kind": kind.id, "title": kind.title, "note": kind.note, "asks": kind.asks} for kind in wave.KINDS.values()],
                    running=wave.any_run(),
@@ -37,10 +37,10 @@ def put_config():
         if not 0 <= share <= 100:
             raise ValueError("Доля песен из прослушиваний — от 0 до 100 процентов.")
         # Сначала проверяется всё, чтобы при ошибке не сохранилась половина настроек.
-        shares = wave.checked_shares(body["source_shares"]) if "source_shares" in body else wave.source_shares()
+        shares = prefs.checked_shares(body["source_shares"]) if "source_shares" in body else prefs.source_shares()
         names = wave.save_artists(names)
         save_settings({"wave_history_share": share, "wave_autofill": str(refill).lower()})
-        return jsonify(artists=names, history_share=share, source_shares=wave.save_shares(shares))
+        return jsonify(artists=names, history_share=share, source_shares=prefs.save_shares(shares))
     except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
 

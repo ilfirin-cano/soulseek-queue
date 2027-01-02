@@ -573,9 +573,8 @@ $('#playlist-detail').onclick = event => {
 let wave = [], wavePlaylist = {}, waveRunPlaylist = null, waveArtistsSaved = null, waveSeeds = 30;
 function showWaveShare() {
   const share = Math.max(0, Math.min(100, Number($('#wave-history-share').value) || 0));
-  const songs = share && Math.max(1, Math.round(waveSeeds * share / 100)), artists = waveSeeds - songs;
-  $('#wave-share-note').textContent = !share ? `Похожее ищется только по исполнителям из списка, до ${waveSeeds} за подбор. Прослушивания не читаются.`
-    : `Похожее ищется по ${waveSeeds} отправным точкам: песен из прослушиваний — ${songs}, исполнителей из списка — ${artists}. Если чего-то не хватает, добавляется другое.`;
+  const songs = share && Math.max(1, Math.round(waveSeeds * share / 100)), favourites = waveSeeds - songs;
+  $('#wave-share-note').textContent = `Похожее ищется по ${waveSeeds} отправным точкам: из прослушиваний — ${songs}, из избранного Navidrome — ${favourites}. Если чего-то не хватает, добавляется другое.`;
 }
 $('#wave-history-share').oninput = showWaveShare;
 /* Доли источников: сумма всегда 100, сдвиг одного ползунка делят остальные незакреплённые. */
@@ -966,7 +965,7 @@ async function loadExclusions(more = false) {
   const {free_days: free, lowest, familiar} = data.rules, titles = new Map(data.groups.map(group => [group.id, group.title]));
   const waits = data.groups.filter(group => group.days).map(group => `${group.title.toLowerCase()} — ${plural(group.days, 'день', 'дня', 'дней')}`);
   $('#exclusions-rules').textContent = `Через сколько трек возвращается: ${waits.join(', ')}. Сначала его оценка ${lowest}% от обычной, `
-    + `к ${free}-му дню — полная. Уже прослушанных в порции не больше 1/${familiar}, пока хватает других.`;
+    + `к ${free}-му дню — полная. Уже прослушанных в порции ${familiar ? `не больше ${familiar}%, пока хватает других` : 'не бывает'}.`;
   $('#exclusions-problem').hidden = !data.problem;
   $('#exclusions-problem').textContent = data.problem ? `Прослушивания из Navidrome не показаны: ${data.problem}` : '';
   $('#exclusions-groups').innerHTML = [{id: '', title: 'Все', count: data.every}, ...data.groups.filter(group => group.count)]

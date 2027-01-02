@@ -31,6 +31,10 @@ DEFAULTS = {
     "api_access_key_hash": "",
     # Сколько процентов отправных точек «Волны» брать из прослушиваний.
     "wave_history_share": "60",
+    # Запас «Моей волны», наибольший процент уже прослушанных треков и песен самого исполнителя в волне по нему.
+    "wave_stock": "10", "wave_familiar": "33", "wave_own_share": "25",
+    # Свои доли источников у отдельных видов волн: {"artist": {"yandex": 100}}.
+    "wave_kind_shares": "{}",
     # Доли треков для «Всех источников», в процентах.
     "wave_source_shares": '{"yandex": 25, "deezer": 25, "listenbrainz": 25, "youtube": 25}',
     # Всё, что попало в очередь и плейлисты до этого времени, «Волна» может предлагать снова.
@@ -66,7 +70,8 @@ REQUEST_PLAYLIST_ID = "wave_request"
 REQUEST_NAME = "Волна по запросу"
 MAX_SLOTS = 20
 SLOTS = {REQUEST_PLAYLIST_ID: REQUEST_NAME, **{f"{REQUEST_PLAYLIST_ID}{n}": f"{REQUEST_NAME} {n}" for n in range(2, MAX_SLOTS + 1)}}
-LASTING = {"starred": ("wave_starred", "Похожее на избранное"), "precise": ("wave_precise", "Точно в моём вкусе")}
+LASTING = {"starred": ("wave_starred", "Похожее на избранное"), "precise": ("wave_precise", "Точно в моём вкусе"),
+           "artists": ("wave_artists", "По списку исполнителей")}
 REQUESTS = {**SLOTS, **dict(LASTING.values())}
 # Ключ для /api/v1; если задан, заменяет созданный в интерфейсе.
 API_ACCESS_KEY = os.environ.get("API_ACCESS_KEY", "").strip()

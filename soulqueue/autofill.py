@@ -10,16 +10,15 @@ import logging
 import threading
 import time
 
-from . import navidrome, playlists, portions, state, wave, waves
+from . import navidrome, playlists, portions, prefs, state, wave, waves
 from .config import DOWNLOADING, RUNNING_SEARCHES, STATUS_GROUPS, WAVE_NAME, WAVE_PLAYLIST_ID, sql_list
 from .db import as_person, connect, person, save_settings, settings
 
 log = logging.getLogger("soulqueue")
-STOCK = 10                # столько непрослушанных треков должно быть готово
 PORTION = 15
 QUIET_SECONDS = 2 * 3600  # после такого перерыва прослушанное убирается из плейлиста
 KEEP_HEARD = 5            # столько прослушанных остаётся, если нового нет: из пустого плейлиста волну не запустить
-MAX_TRIES = 3             # столько заказов подряд без единого нового прослушивания идут с обычной паузой
+MAX_TRIES = 3             # столько заказов подряд, от которых не появилось ни одного трека, идут с обычной паузой
 ORDER_PAUSE = 300         # не чаще одного заказа за это время
 # Дальше заказы не прекращаются, а становятся всё реже: сбой мог пройти, а слушать пока нечего.
 LONG_PAUSES = (1800, 3600, 2 * 3600, 4 * 3600, 6 * 3600)
@@ -178,8 +177,19 @@ def tidy(watched, entries, passed):
     return True
 
 
-def settle_failed_order():
-    """Заказ, на который не ответил ни один источник, попыткой не считается: виновата связь, а не вкусы."""
+def brought_something():
+    """Появились ли в «Моей волне» новые треки после последнего заказа."""
+    last = float(settings()["wave_autofill_at"])
+    return any(playlists.added_at(entry) > last for entry in playlists._playlist_entries(own().mine.playlist_id))
+
+
+def settle_order():
+    """Чем кончился прошлый заказ. Попыткой считается только тот, что ничего не принёс.
+
+    Заказ, на который не ответил ни один источник, тоже не в счёт: виновата связь, а не вкусы.
+    """
+    if int(settings()["wave_autofill_tries"]) and brought_something():
+        save_settings({"wave_autofill_tries": 0})
     saved = settings()
     # Номер хранится в базе: подбор могло прервать и выключение сервера.
     portion = saved["wave_autofill_portion"]
@@ -219,8 +229,9 @@ def obstacle():
 
 def order(ready, fresh, every):
     """Заказать порцию «Моей волны», если запас мал. Паузу, поставленную пользователем, автопополнение не снимает."""
-    settle_failed_order()
-    short = ready + fresh < STOCK
+    settle_order()
+    stock_size = prefs.number("stock")
+    short = ready + fresh < stock_size
     if not short or every >= MAX_BACKLOG or obstacle() or wave.current_run(own().mine.playlist_id):
         return
     tries, at = int(settings()["wave_autofill_tries"]), next_order_at()
@@ -235,7 +246,7 @@ def order(ready, fresh, every):
         return
     own().mine.id, own().mine.at = portion, time.time()
     save_settings({"wave_autofill_tries": tries + 1, "wave_autofill_at": own().mine.at, "wave_autofill_portion": portion})
-    own().mine.note(f"новых треков готово {ready}, в работе {fresh}, нужно {STOCK}. Заказано ещё {PORTION}: {wave.LEVELS[level].lower()}, все источники")
+    own().mine.note(f"новых треков готово {ready}, в работе {fresh}, нужно {stock_size}. Заказано ещё {PORTION}: {wave.LEVELS[level].lower()}, все источники")
 
 
 def exists(watched):
@@ -349,7 +360,8 @@ def saved_waves():
     result = []
     for one in found:
         # О чём волна, начатая до версии 0.0.24, неизвестно, и показать её нечем.
-        if not one.about or one.run not in kept:
+        # Пробные волны из веб-интерфейса плееру не показываются.
+        if not one.about or one.run not in kept or wave.kind_of(one.about).section == "test":
             continue
         request = watched_request(one)
         entries, _, ready, _, every = stock(request)
@@ -399,7 +411,15 @@ def remove(watched, song_id):
     playlists.hide_entries(ids, set(ids))
     if watched is not own().mine:
         portions.hide(watched.run, [entry["path"] for entry in found])
+    else:
+        asked_for(now=True)   # Запас убавил слушатель, и замену нужно искать сразу.
     return found[0]["title"]
+
+
+def asked_for(now=False):
+    """Слушатель сам просит музыку: долгая пауза после неудачных заказов больше не нужна. now — и обычная тоже."""
+    own().failures = 0
+    save_settings({"wave_autofill_tries": 0, **({"wave_autofill_at": 0} if now else {})})
 
 
 def started_over(portion_id):
@@ -429,13 +449,13 @@ def mine():
 
 def summary():
     """Для интерфейса: включено ли, сколько новых треков готово и что мешает."""
-    result = {"enabled": enabled(), "wanted": STOCK, "ready": 0, "pending": 0, "problem": None, "next_order": None, "tries": 0}
+    result = {"enabled": enabled(), "wanted": prefs.number("stock"), "ready": 0, "pending": 0, "problem": None, "next_order": None, "tries": 0}
     if not navidrome.configured():
         result["problem"] = "Navidrome не подключён"
     elif exists(own().mine):
         _, _, result["ready"], result["pending"], _ = stock(own().mine)
         result["problem"] = own().error or obstacle()
-        if result["ready"] + result["pending"] < STOCK and (at := next_order_at()) > time.time():
+        if result["ready"] + result["pending"] < result["wanted"] and (at := next_order_at()) > time.time():
             # Обычная короткая пауза никому не мешает, а о долгой нужно сказать.
             result.update(next_order=at, tries=int(settings()["wave_autofill_tries"]), unreachable=bool(own().failures))
     else:

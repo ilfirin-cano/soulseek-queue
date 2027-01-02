@@ -118,7 +118,7 @@ def test_orders_slow_down_without_listening_and_survive_restart(client, plays, o
     assert len(orders) == autofill.MAX_TRIES + 2
 
 
-def test_orders_lost_to_connection_do_not_count(client, slskd, plays, fill, monkeypatch):
+def test_orders_lost_to_connection_do_not_count(client, liked, slskd, plays, fill, monkeypatch):
     fill(3)
     client.put("/api/wave/config", json={"artists": ["Ария"], "history_share": 0})
 
@@ -249,7 +249,7 @@ def test_downloaded_again_track_is_new(plays, orders, fill, base, add_track):
     assert listed(base) == ["1", "0"]
 
 
-def test_player_starts_my_wave_over(client, plays, fill, base, add_track, monkeypatch, slskd):
+def test_player_starts_my_wave_over(client, liked, plays, fill, base, add_track, monkeypatch, slskd):
     from soulqueue import wave_sources as sources
     headers = {"X-API-Key": client.post("/api/access-key").json["key"]}
     fill(3)

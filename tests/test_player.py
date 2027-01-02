@@ -90,7 +90,7 @@ def test_key_from_environment(client, monkeypatch):
     assert client.post("/api/access-key").status_code == 409 and client.delete("/api/access-key").status_code == 409
 
 
-def test_portion_is_ordered_picked_and_queued(client, key, monkeypatch):
+def test_portion_is_ordered_picked_and_queued(client, liked, key, monkeypatch):
     monkeypatch.setattr(wave.wave_sources, "similar", lambda source, artist, title, pick: [
         {"artist": f"Группа {n}", "title": "Песня", "popularity": None, "url": ""} for n in range(9)])
     answer = client.post("/api/v1/wave", headers=key, json={"limit": 4})

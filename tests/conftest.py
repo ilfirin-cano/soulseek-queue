@@ -94,5 +94,12 @@ def add_track(client):
 
 
 @pytest.fixture
+def liked(client, monkeypatch):
+    """Избранное в Navidrome: любимые исполнители — те, кого тест записал в список на вкладке «Волна»."""
+    from soulqueue import wave
+    monkeypatch.setattr(wave, "favourites", lambda: ([(name, "") for name in wave.artists()], set()))
+
+
+@pytest.fixture
 def base():
     return BASE

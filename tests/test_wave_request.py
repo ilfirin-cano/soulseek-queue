@@ -158,7 +158,7 @@ def test_other_request_does_not_disturb_running_one(client, monkeypatch):
     assert wave.any_run() is None
 
 
-def test_request_does_not_wait_for_my_wave(client, monkeypatch):
+def test_request_does_not_wait_for_my_wave(client, liked, monkeypatch):
     gate = threading.Event()
 
     def similar(source, artist, title, pick):

@@ -5,7 +5,7 @@ import time
 
 from flask import Blueprint, jsonify, request
 
-from . import autofill, catalog, navidrome, people, portions, singles, state, wave, waves
+from . import autofill, catalog, navidrome, people, portions, prefs, singles, state, wave, waves
 from .config import API_ACCESS_KEY
 from .db import person, save_settings, settings
 from .routes_queue import abandon, json_body
@@ -22,6 +22,7 @@ def expected_digest():
 # Плеер опрашивает порцию каждые несколько секунд, поэтому в лог идут только изменившиеся ответы.
 logged, logged_lock = {}, threading.Lock()
 REPEAT_SECONDS = 600
+OWNER_ONLY = "Эту настройку меняет владелец сервиса: она общая для всех."
 AHEAD = 2     # с таким запасом в очереди плеер дождётся полного подбора
 
 
@@ -113,6 +114,8 @@ def start():
                                 shares=body.get("source_shares"), about=about, quick=quick, fresh=fresh)
             if fresh and placed[1]:
                 autofill.started_over(placed[0])
+            elif not about:
+                autofill.asked_for()
             return placed
         portion_id, started = portions.once(request_id(body), place)
     except (TypeError, ValueError) as exc:
@@ -204,19 +207,45 @@ def remove_track(kind, song_id):
 def kinds():
     """Какие бывают волны и как они настроены: новая волна появляется в плеере без его обновления."""
     note("waves", "GET /api/v1/waves · список волн", REPEAT_SECONDS)
-    return jsonify(waves=wave.catalog(), levels=[{"id": level, "title": title} for level, title in wave.LEVELS.items()])
+    return jsonify(waves=wave.catalog(), levels=[{"id": level, "title": title} for level, title in wave.LEVELS.items()],
+                   sources=[{"id": name, "title": title} for name, title in wave.NAMES.items()],
+                   source_shares=prefs.source_shares(), editable=prefs.editable())
 
 
 @bp.put("/waves/<kind>")
 def tune(kind):
     """Запомнить настройки одной волны. Они действуют и на автопополнение, и на продолжение."""
-    level = str(json_body().get("level"))
+    body = json_body()
+    given = {name: body[name] for name in ("level", "source_shares", "own_share") if name in body}
+    if given.keys() - {"level"} and not prefs.editable():
+        return jsonify(error=OWNER_ONLY), 403
     try:
-        wave.save_level(kind, level)
-    except ValueError as exc:
+        wave.tune(kind, given)
+    except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
-    wave.log_event("api", f"PUT /api/v1/waves/{kind} → {wave.LEVELS[level].lower()}")
+    wave.log_event("api", f"PUT /api/v1/waves/{kind} → {', '.join(f'{name}: {value}' for name, value in given.items())}"[:600])
     return jsonify(next(item for item in wave.catalog() if item["kind"] == kind))
+
+
+@bp.get("/settings")
+def get_settings():
+    """Общие настройки подбора вместе с описанием: плеер показывает их, не зная заранее, какие они бывают."""
+    note("settings", "GET /api/v1/settings · настройки подбора", REPEAT_SECONDS)
+    return jsonify(prefs.listing())
+
+
+@bp.patch("/settings")
+def change_settings():
+    """Изменить несколько настроек сразу: {"stock": 20}. Если хоть одна неверна, не меняется ни одна."""
+    if not prefs.editable():
+        return jsonify(error=OWNER_ONLY), 403
+    body = json_body()
+    try:
+        prefs.change(body)
+    except (TypeError, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
+    wave.log_event("api", f"PATCH /api/v1/settings → {', '.join(f'{name}: {value}' for name, value in body.items())}"[:600])
+    return jsonify(prefs.listing())
 
 
 @bp.get("/wave/<portion_id>")

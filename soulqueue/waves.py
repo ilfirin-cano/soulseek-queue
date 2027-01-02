@@ -6,8 +6,9 @@
 import json
 import typing
 
-from .config import LASTING, MAX_SLOTS, SLOTS, personal_id, split_playlist
-from .db import connect, person, settings
+from . import prefs
+from .config import LASTING, SLOTS, personal_id, split_playlist
+from .db import connect, person
 from .wave_sources import norm
 
 
@@ -67,7 +68,7 @@ def same(about):
 
 def limit():
     """Сколько волн по треку и исполнителю хранится у каждого."""
-    return max(1, min(MAX_SLOTS, int(settings()["wave_slots"])))
+    return prefs.number("slots")
 
 
 def choose(about, busy=()):
