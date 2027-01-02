@@ -75,6 +75,8 @@ LASTING = {"starred": ("wave_starred", "Похожее на избранное")
 REQUESTS = {**SLOTS, **dict(LASTING.values())}
 # Ключ для /api/v1; если задан, заменяет созданный в интерфейсе.
 API_ACCESS_KEY = os.environ.get("API_ACCESS_KEY", "").strip()
+# Откуда брать сборки плеера для обновления из приложения; пусто — не искать.
+APP_REPOSITORY = os.environ.get("APP_REPOSITORY", "ilfirin-cano/wavio-f").strip().strip("/")
 AUDIO_EXTS = {".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wav", ".aiff", ".wma"}
 NAVIDROME_MUSIC_PATH = os.environ.get("NAVIDROME_MUSIC_PATH", "").strip()
 NAVIDROME_PLAYLIST_PATH = os.environ.get("NAVIDROME_PLAYLIST_PATH", "").strip()

@@ -2,7 +2,7 @@
 import logging
 import threading
 
-from . import autofill, navidrome, slskd, state
+from . import appupdate, autofill, navidrome, slskd, state
 from .downloads import move_monitor, transfer_monitor
 from .navidrome import navidrome_scan_monitor
 from .playlists import sync_navidrome_playlist
@@ -32,5 +32,5 @@ def start():
     state.scheduler_thread = threading.Thread(target=scheduler, daemon=True, name="track-scheduler")
     state.scheduler_thread.start()
     for target in (transfer_monitor, move_monitor, navidrome_scan_monitor, sync_navidrome_playlist,
-                   connection_monitor, autofill.monitor):
+                   connection_monitor, autofill.monitor, appupdate.monitor):
         threading.Thread(target=target, daemon=True, name=target.__name__).start()

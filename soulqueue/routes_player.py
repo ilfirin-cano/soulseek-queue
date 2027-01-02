@@ -3,9 +3,9 @@ import hmac
 import threading
 import time
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, request, send_file
 
-from . import autofill, catalog, navidrome, people, portions, prefs, singles, state, wave, waves
+from . import appupdate, autofill, catalog, navidrome, people, portions, prefs, singles, state, wave, waves
 from .config import API_ACCESS_KEY
 from .db import person, save_settings, settings
 from .routes_queue import abandon, json_body
@@ -294,6 +294,26 @@ def download():
         return jsonify(error=str(exc)), 400
     wave.log_event("api", f"POST /api/v1/downloads · {item['artist']} — {item['title']} → {'скачиваю' if started else 'уже есть'}"[:600], at)
     return jsonify(item=item, started=started), 202
+
+
+@bp.get("/app")
+def app_build():
+    """Последняя сборка плеера. downloading — сервис ещё забирает более новую, спросите через пару секунд."""
+    appupdate.check()
+    result = appupdate.state()
+    build = result["latest"] and result["latest"]["build"]
+    note("app", f"GET /api/v1/app → сборка {build or 'не найдена'}{', скачивается новая' if result['downloading'] else ''}"
+                f"{'. ' + result['problem'] if result['problem'] else ''}"[:600])
+    return jsonify(result)
+
+
+@bp.get("/app/<int:build>.apk")
+def app_file(build):
+    path = appupdate.apk(build)
+    if not path:
+        return jsonify(error="Этой сборки уже нет, проверьте обновления ещё раз."), 404
+    wave.log_event("api", f"GET /api/v1/app/{build}.apk · телефон скачивает сборку")
+    return send_file(path, mimetype="application/vnd.android.package-archive", as_attachment=True, download_name=path.name)
 
 
 @key_bp.get("/api/access-key")

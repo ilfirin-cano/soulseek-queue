@@ -9,7 +9,7 @@ const LABELS = {
   error_queued: 'Повтор после ошибки', sequential_queued: 'Ждёт повтора', sequential_searching: 'Повторный поиск',
   found: 'Найдено', download_queuing: 'Передача в slskd', download_queued: 'Ждёт скачивания', downloading: 'Скачивается',
   downloaded: 'Скачано', download_error: 'Ошибка скачивания', not_found: 'Не найдено', error: 'Ошибка поиска',
-  api: 'API', auto: 'Автопополнение', recommended: 'Не в очереди', available: 'Скачано',
+  api: 'API', auto: 'Автопополнение', app: 'Приложение', recommended: 'Не в очереди', available: 'Скачано',
 };
 const BADGES = {
   searching: 'searching', retrying: 'searching', sequential_searching: 'searching', found: 'found',

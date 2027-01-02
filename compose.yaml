@@ -11,6 +11,7 @@ services:
       SLSKD_URL: ${SLSKD_URL:-http://slskd:5030}
       SLSKD_API_KEY: ${SLSKD_API_KEY:-}
       API_ACCESS_KEY: ${API_ACCESS_KEY:-}
+      APP_REPOSITORY: ${APP_REPOSITORY-ilfirin-cano/wavio-f}
       SEARCH_SECONDS: ${SEARCH_SECONDS:-30}
       RETRY_SECONDS: ${RETRY_SECONDS:-90}
       CONCURRENCY: ${CONCURRENCY:-3}
